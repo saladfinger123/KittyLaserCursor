@@ -1,0 +1,237 @@
+namespace catcursor
+
+const WAIT_DEBOUNCE_S: f64 = 0.25
+const BG_DEBOUNCE_S: f64 = 0.40
+const LOAD_MIN_HOLD_S: f64 = 1.20
+const LOAD_EXIT_HOLD_S: f64 = 0.30
+const HOVER_DEBOUNCE_S: f64 = 0.25
+const TYPING_WINDOW_S: f64 = 1.20
+const TYPING_MIN_BEATS: i32 = 4
+const MOUSE_EXCL_MS: u64 = 30
+const TICK_MOD: u64 = 4_294_967_296
+const TICK_HALF: u64 = 2_147_483_648
+
+@derive(Copy, Eq, Show)
+pub enum AmbientKind {
+    None
+    Loading
+    Typing
+    Hover
+}
+
+@derive(Copy)
+pub struct AmbientReading {
+    pub kind: AmbientKind = .None
+    pub rate: f64 = 1.0
+}
+
+@derive(Copy)
+pub struct ActivitySampleInput {
+    pub act: WinActivity = WinActivity {}
+    pub ptr_x: i32 = 0
+    pub ptr_y: i32 = 0
+    pub mouse_down: bool = false
+    pub downloading: bool = false
+    pub allow_loading: bool = true
+    pub allow_typing: bool = true
+    pub dt: f64 = FRAME_INTERVAL
+    pub t_s: f64 = 0.0
+}
+
+/// Unsigned 32-bit tick difference `(a - b) mod 2^32`, safe across the 49.7-day GetTickCount wrap.
+pub fn tick_diff_u32(a: u32, b: u32) -> u64 {
+    (a.to_u64() + TICK_MOD - b.to_u64()) % TICK_MOD
+}
+
+/// Return true if tick `a` is strictly later than `b` by more than `min_ms` (within 2^31 ms).
+priv fn tick_after_by(a: u32, b: u32, min_ms: u64) -> bool {
+    let d = tick_diff_u32(a, b)
+    d > min_ms && d < TICK_HALF
+}
+
+/// Zero-allocation ambient activity detector converting Win32 cursor kind + last-input timestamps
+/// into debounced Loading / Typing / Hover states without any keyboard hook or Raw Input keyboard capture.
+pub struct ActivityDetector {
+    pub initialized: bool = false
+    pub prev_input_tick: u32 = 0
+    pub prev_ptr_x: i32 = 0
+    pub prev_ptr_y: i32 = 0
+
+    // One-frame delayed candidate beat so late mouse Raw Input messages cancel false positives.
+    pub pending_beat: bool = false
+    pub pending_tick: u32 = 0
+    pub pending_time: f64 = 0.0
+
+    // Fixed 16-slot ring of confirmed non-mouse activity timestamps (seconds).
+    pub beats: [f64; 16] = [-100.0; 16]
+    pub beat_head: u64 = 0
+    pub last_beat_s: f64 = -100.0
+    pub typing_active: bool = false
+    pub typing_rate: f64 = 1.0
+
+    // Debounced cursor states.
+    pub wait_s: f64 = 0.0
+    pub bg_s: f64 = 0.0
+    pub hand_s: f64 = 0.0
+    pub load_active: bool = false
+    pub load_from_wait: bool = false
+    pub load_started_s: f64 = -100.0
+    pub load_gone_s: f64 = 0.0
+}
+
+pub fn ActivityDetector.new() -> ActivityDetector {
+    ActivityDetector {}
+}
+
+pub fn ActivityDetector.reset(mut d: ActivityDetector) {
+    d.initialized = false
+    d.pending_beat = false
+    d.typing_active = false
+    d.typing_rate = 1.0
+    d.wait_s = 0.0
+    d.bg_s = 0.0
+    d.hand_s = 0.0
+    d.load_active = false
+    d.load_from_wait = false
+    d.load_gone_s = 0.0
+    d.last_beat_s = -100.0
+    for i in 0u64..16 {
+        d.beats[i] = -100.0
+    }
+}
+
+priv fn push_beat(mut d: ActivityDetector, t_s: f64) {
+    d.beats[d.beat_head] = t_s
+    d.beat_head = (d.beat_head + 1) % 16
+    d.last_beat_s = t_s
+}
+
+/// Sample one frame of Win32 activity and return the highest-priority ambient animation state.
+pub fn ActivityDetector.sample(mut d: ActivityDetector, inp: ActivitySampleInput) -> AmbientReading {
+    let act = inp.act
+    let ptr_x = inp.ptr_x
+    let ptr_y = inp.ptr_y
+    let mouse_down = inp.mouse_down
+    let downloading = inp.downloading
+    let allow_loading = inp.allow_loading
+    let allow_typing = inp.allow_typing
+    let dt = inp.dt
+    let t_s = inp.t_s
+    if !d.initialized {
+        d.initialized = true
+        d.prev_input_tick = act.last_input_tick
+        d.prev_ptr_x = ptr_x
+        d.prev_ptr_y = ptr_y
+        d.pending_beat = false
+        return AmbientReading {}
+    }
+
+    let ptr_moved = (ptr_x != d.prev_ptr_x) || (ptr_y != d.prev_ptr_y)
+    d.prev_ptr_x = ptr_x
+    d.prev_ptr_y = ptr_y
+
+    // 1. Confirm or cancel previous frame's candidate non-mouse beat.
+    if d.pending_beat {
+        d.pending_beat = false
+        if allow_typing && !ptr_moved && !mouse_down && tick_after_by(d.pending_tick, act.last_mouse_tick, MOUSE_EXCL_MS) {
+            push_beat(mut d, d.pending_time)
+        }
+    }
+
+    // 2. Detect new non-mouse input timestamp change (queued for 1-frame confirmation).
+    if act.last_input_tick != d.prev_input_tick {
+        d.prev_input_tick = act.last_input_tick
+        if allow_typing && !ptr_moved && !mouse_down && tick_after_by(act.last_input_tick, act.last_mouse_tick, MOUSE_EXCL_MS) {
+            d.pending_beat = true
+            d.pending_tick = act.last_input_tick
+            d.pending_time = t_s
+        }
+    }
+
+    // 3. Evaluate typing activity over the trailing 1.2s window.
+    if !allow_typing || ptr_moved || mouse_down {
+        if !allow_typing {
+            d.typing_active = false
+            d.pending_beat = false
+        }
+    }
+    if allow_typing {
+        let count: i32 = 0
+        for i in 0u64..16 {
+            let bt = d.beats[i]
+            if bt >= 0.0 && t_s - bt <= TYPING_WINDOW_S && t_s >= bt {
+                count += 1
+            }
+        }
+        if count >= TYPING_MIN_BEATS {
+            d.typing_active = true
+        } else if d.typing_active && (t_s - d.last_beat_s > TYPING_WINDOW_S) {
+            d.typing_active = false
+        }
+        let target_rate = clamp_f64((count.to_f64() / TYPING_WINDOW_S) / 4.0, 0.75, 2.25)
+        let alpha = 1.0 - std.f64.exp(-dt / 0.25)
+        d.typing_rate += (target_rate - d.typing_rate) * alpha
+    }
+
+    // 4. Evaluate cursor-based Loading & Hover with debounce and minimum hold.
+    if allow_loading {
+        if act.cursor_kind == CURSOR_KIND_WAIT {
+            d.wait_s += dt
+        } else {
+            d.wait_s = 0.0
+        }
+        if act.cursor_kind == CURSOR_KIND_APPSTARTING {
+            d.bg_s += dt
+        } else {
+            d.bg_s = 0.0
+        }
+        if act.cursor_kind == CURSOR_KIND_HAND {
+            d.hand_s += dt
+        } else {
+            d.hand_s = 0.0
+        }
+
+        let wait_ready = d.wait_s >= WAIT_DEBOUNCE_S
+        let bg_ready = d.bg_s >= BG_DEBOUNCE_S || downloading
+        if wait_ready || bg_ready {
+            if !d.load_active {
+                d.load_active = true
+                d.load_started_s = t_s
+            }
+            if wait_ready { d.load_from_wait = true }
+            else if !d.load_from_wait || act.cursor_kind != CURSOR_KIND_WAIT {
+                d.load_from_wait = false
+            }
+            d.load_gone_s = 0.0
+        } else if d.load_active {
+            d.load_gone_s += dt
+            if (t_s - d.load_started_s >= LOAD_MIN_HOLD_S) && (d.load_gone_s >= LOAD_EXIT_HOLD_S) {
+                d.load_active = false
+                d.load_from_wait = false
+                d.load_gone_s = 0.0
+            }
+        }
+    } else {
+        d.wait_s = 0.0
+        d.bg_s = 0.0
+        d.hand_s = 0.0
+        d.load_active = false
+        d.load_from_wait = false
+        d.load_gone_s = 0.0
+    }
+
+    // 5. Priority arbitration: Wait Loading > Typing > Background/Download Loading > Hover.
+    if d.load_active && d.load_from_wait {
+        return AmbientReading { kind: .Loading, rate: 1.0 }
+    }
+    if d.typing_active && allow_typing {
+        return AmbientReading { kind: .Typing, rate: d.typing_rate }
+    }
+    if d.load_active {
+        return AmbientReading { kind: .Loading, rate: 1.0 }
+    }
+    if allow_loading && d.hand_s >= HOVER_DEBOUNCE_S {
+        return AmbientReading { kind: .Hover, rate: 1.0 }
+    }
+    AmbientReading {}
+}

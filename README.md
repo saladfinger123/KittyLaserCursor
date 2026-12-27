@@ -11,7 +11,7 @@
 
 > **隐私声明**
 >
-> KittyLaserCursor 是一款本地桌面光标动画工具，不提供远程控制功能，也不保存或上传任何鼠标轨迹。应用仅在本机处理鼠标位置、点击与滚轮事件以驱动桌面小猫动画；自动更新仅向 GitHub Releases API 查询公开版本元数据。
+> KittyLaserCursor 是一款本地桌面光标动画工具，不提供远程控制功能，也不保存或上传任何鼠标或键盘数据。应用在本机处理鼠标位置、点击与滚轮事件，并读取当前系统光标类型和最近一次输入的时间，用于驱动小猫动画。应用不监听键盘，不获取、记录或上传任何按键内容；“打字中”动画仅根据输入时间推测，可在托盘菜单中随时关闭；自动更新仅向 GitHub Releases API 查询公开版本元数据。
 
 **KittyLaserCursor** 使用 **Blood** 编程语言实现完整的实时 3D 骨骼解算、SDF 轮廓追踪、16 套程序化动画片段、五次 Hermite 姿态混合与 3D 毛线球物理，通过原生 **Direct2D (`d2d1.dll`)** 在 **Windows ARM64 (`PE 0xAA64`)** 与 **Windows x64 (`PE 0x8664`)** 上实时矢量渲染，让桌面小猫以自然的有限加减速滞后追赶你的红色激光点光标。
 
@@ -21,8 +21,8 @@
 
 前往 [Releases](https://github.com/saladfinger123/KittyLaserCursor/releases/latest) 下载对应架构的安装包：
 
-- **Windows x64**：`KittyLaserCursor-2.0.1-Setup-x64.exe`（便携版：`KittyLaserCursor-Windows-x64.zip`）
-- **Windows ARM64**：`KittyLaserCursor-2.0.1-Setup-arm64.exe`（便携版：`KittyLaserCursor-Windows-arm64.zip`）
+- **Windows x64**：`KittyLaserCursor-2.1.0-Setup-x64.exe`（便携版：`KittyLaserCursor-Windows-x64.zip`）
+- **Windows ARM64**：`KittyLaserCursor-2.1.0-Setup-arm64.exe`（便携版：`KittyLaserCursor-Windows-arm64.zip`）
 
 ## 动画与互动特性（对标 `#play`）
 
@@ -38,8 +38,13 @@
   - 快速剧烈晃动（`hard` 摇晃检测）：触发 3.6s `spinFall` 陀螺眩晕、摔倒划爪、螺旋眼与头顶绕星
   - 左键拖拽：隐藏红点并伸爪推起实时 3D 旋转毛线球（带 15 节随动尾线、惯性滚动、边界反弹与淡出）
   - 托盘右键「喵一声 (Meow!)」：张嘴露舌与小虎牙，弹出手绘风格 `MEOW!` 气泡
-- **系统托盘、开机自启与自动更新**：
-  - 右键托盘猫咪图标可切换 **黑猫 / 橘猫（带 3D 曲面虎斑条纹）**、**小 (55) / 中 (78) / 大 (116)** 三档尺寸、喵一声、**开机自动启动**、**检查更新**、暂停/恢复或退出
+- **系统托盘、个性化、状态动画与自动更新**：
+  - 右键托盘分级子菜单支持：
+    - **猫咪花色（6 种）**：黑猫、橘猫（3D 曲面虎斑条纹）、三花、布偶、银渐层、金渐层（基于可见表面色块场，稳态 0 堆分配）
+    - **猫咪大小**：小 (55) / 中 (78) / 大 (116)
+    - **猫咪透明度**：100% / 85% / 70% / 55% / 40%（整窗平滑透明，不透出内部图层）
+    - **激光笔大小与颜色**：小 / 中 / 大三档，红 / 绿 / 蓝 / 紫 / 橙 5 色预设（支持 DPI 感知动态重建，零闪烁）
+    - **状态动画**：载入中（系统等待/后台忙/下载更新时歪头 + 额头 8 点旋转指示）、打字中（零键盘监听的输入节拍判定 + 迷你小键盘交替敲击）、悬停链接好奇探头，均可独立开关并自动按 30 FPS 降帧省电
   - 开机自动启动读写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\KittyLaserCursor`，与安装向导中的开机自启选项实时同步，无需管理员权限
   - 自动更新通过系统 WinHTTP 在后台线程异步检查 [GitHub Releases](https://github.com/saladfinger123/KittyLaserCursor/releases/latest)，按当前架构（`arm64` / `x64`）自动匹配安装包，使用 Windows CNG 校验 `SHA256SUMS.txt` 后静默升级并自动重启新版
   - 双击托盘图标快速暂停/恢复；悬停显示实时帧率
@@ -56,7 +61,8 @@
 | --- | --- | --- |
 | `pose.blood` | Blood | 70 字段 `Pose` 结构、66 通道打包/解包、角度包裹插值与左右镜像 |
 | `clips.blood` | Blood | Fritsch-Carlson 单调三次样条（PCHIP）与全部 16 套程序化动画片段 |
-| `controller.blood` | Blood | `CatController` 状态机、`ShakeDetector`（轻抚/猛晃识别）、五次 Hermite 混合器、次级弹簧与四足锁定 IK |
+| `controller.blood` | Blood | `CatController` 状态机、`ShakeDetector`（轻抚/猛晃识别）、五次 Hermite 混合器、状态动画仲裁与四足锁定 IK |
+| `activity.blood` | Blood | 零堆分配 `ActivityDetector`（光标状态防抖 + 零键盘监听的 `GetLastInputInfo` 节拍判定 + 49.7 天回绕安全） |
 | `rig.blood` | Blood | 3D 骨骼解算、椭球体 SDF 场、Marching Squares 轮廓追踪、橘猫 3D 条纹、表情眼嘴、边缘高光与粒子 FX；缓冲全部复用，稳态渲染每帧 0 次堆分配 |
 | `yarn.blood` | Blood | 3D 旋转矩阵毛线球、30 条球面缠线、15 节随动尾线、壁面反弹与重力物理 |
 | `app.blood` | Blood | 60 FPS 与自适应降帧主循环、Raw Input 鼠标/滚轮处理、双 Direct2D 分层窗口合成、托盘与 `--benchmark` |

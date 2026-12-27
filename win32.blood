@@ -26,6 +26,31 @@ pub const MENU_CHECK_UPDATE: i32 = 7
 pub const MENU_SIZE_SMALL: i32 = 55
 pub const MENU_SIZE_MEDIUM: i32 = 78
 pub const MENU_SIZE_LARGE: i32 = 116
+pub const MENU_COAT_CALICO: i32 = 201
+pub const MENU_COAT_RAGDOLL: i32 = 202
+pub const MENU_COAT_SILVER: i32 = 203
+pub const MENU_COAT_GOLDEN: i32 = 204
+pub const MENU_OPACITY_100: i32 = 300
+pub const MENU_OPACITY_85: i32 = 301
+pub const MENU_OPACITY_70: i32 = 302
+pub const MENU_OPACITY_55: i32 = 303
+pub const MENU_OPACITY_40: i32 = 304
+pub const MENU_LASER_SMALL: i32 = 401
+pub const MENU_LASER_MEDIUM: i32 = 402
+pub const MENU_LASER_LARGE: i32 = 403
+pub const MENU_LASER_RED: i32 = 501
+pub const MENU_LASER_GREEN: i32 = 502
+pub const MENU_LASER_BLUE: i32 = 503
+pub const MENU_LASER_PURPLE: i32 = 504
+pub const MENU_LASER_ORANGE: i32 = 505
+pub const MENU_TOGGLE_ANIM_LOADING: i32 = 601
+pub const MENU_TOGGLE_ANIM_TYPING: i32 = 602
+
+pub const CURSOR_KIND_UNKNOWN: i32 = 0
+pub const CURSOR_KIND_WAIT: i32 = 1
+pub const CURSOR_KIND_APPSTARTING: i32 = 2
+pub const CURSOR_KIND_HAND: i32 = 3
+pub const CURSOR_KIND_IBEAM: i32 = 4
 
 pub const WAIT_TIMEOUT_OR_TIMER: i32 = 0
 pub const WAIT_GUARD_EXITED: i32 = 1
@@ -60,6 +85,28 @@ pub struct WinEvent {
     pub delta_y: i32 = 0
 }
 
+@repr(C)
+@derive(Copy)
+pub struct WinMenuState {
+    pub coat_id: i32 = 0
+    pub size_px: i32 = 78
+    pub opacity: i32 = 100
+    pub laser_size_pct: i32 = 100
+    pub laser_color_id: i32 = 0
+    pub anim_loading: i32 = 1
+    pub anim_typing: i32 = 1
+    pub is_paused: i32 = 0
+    pub autostart_on: i32 = 0
+}
+
+@repr(C)
+@derive(Copy)
+pub struct WinActivity {
+    pub cursor_kind: i32 = 0
+    pub last_input_tick: u32 = 0
+    pub last_mouse_tick: u32 = 0
+}
+
 /// Thin FFI surface to Windows ARM64 / x64 Win32, Direct2D, Raw Input, and Tray APIs.
 extern service Win32 {
     fn init_dpi_and_com() -> i32 = "win_init_dpi_and_com"
@@ -73,6 +120,7 @@ extern service Win32 {
 
     fn laser_init() -> u64 = "win_laser_init"
     fn laser_guard_handle(laser: u64) -> u64 = "win_laser_guard_handle"
+    fn laser_configure(laser: u64, size_pct: i32, rgb: u32, dpi_scale: f64) -> i32 = "win_laser_configure"
     fn laser_set(laser: u64, mode: i32) -> i32 = "win_laser_set"
     fn laser_invalidate(laser: u64) = "win_laser_invalidate"
     fn laser_destroy(laser: u64) = "win_laser_destroy"
@@ -89,13 +137,14 @@ extern service Win32 {
     fn get_cursor_pos(mut out: WinPoint) -> i32 = "win_get_cursor_pos"
     fn is_left_button_down() -> i32 = "win_is_left_button_down"
     fn monitor_from_point(x: i32, y: i32, mut out: WinMonitor) -> i32 = "win_monitor_from_point"
+    fn sample_activity(ctx: u64, mut out: WinActivity) -> i32 = "win_sample_activity"
 
     fn layer_hide(hwnd: u64) = "win_layer_hide"
     fn layer_order(hwnd: u64, other: u64, above: i32) = "win_layer_order"
 
     fn tray_set_tip(ctx: u64, tip: [u8]) -> i32 = "win_tray_set_tip"
     fn tray_readd(ctx: u64) -> i32 = "win_tray_readd"
-    fn show_context_menu(ctx: u64, is_orange: i32, size_px: i32, is_paused: i32, autostart_on: i32, version: [u8]) -> i32 = "win_show_context_menu"
+    fn show_context_menu(ctx: u64, state: WinMenuState, version: [u8]) -> i32 = "win_show_context_menu"
 
     fn arch_is_arm64() -> i32 = "win_arch_is_arm64"
     fn autostart_get() -> i32 = "win_autostart_get"

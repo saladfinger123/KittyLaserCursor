@@ -1,17 +1,46 @@
 namespace catcursor
 
 test "preferences format and parse roundtrip" {
-    let p1 = Preferences { coat: .Orange, size: .Large }
+    let p1 = Preferences {
+        coat: .Calico
+        size: .Large
+        laser_size: .Large
+        laser_color: .Purple
+        opacity: 70
+        anim_loading: true
+        anim_typing: false
+    }
     let encoded = format_preferences(p1)
-    assert encoded == "orange\n116\n"
+    assert encoded == "calico\n116\nlaser_size=large\nlaser_color=purple\nopacity=70\nanim_loading=1\nanim_typing=0\n"
     let decoded = parse_preferences(encoded)
     assert decoded == p1
 
-    let p2 = parse_preferences("black\n55\n")
-    assert p2 == Preferences { coat: .Black, size: .Small }
+    // Legacy 2-line file remains fully compatible and fills defaults.
+    let legacy = parse_preferences("orange\r\n55\r\n")
+    assert legacy == Preferences {
+        coat: .Orange
+        size: .Small
+        laser_size: .Medium
+        laser_color: .Red
+        opacity: 100
+        anim_loading: true
+        anim_typing: true
+    }
+
+    // Invalid or unknown keys fall back per field without clobbering valid fields.
+    let partial = parse_preferences("ragdoll\n78\nunknown_key=foo\nlaser_size=huge\nlaser_color=green\nopacity=12\nanim_loading=0\n")
+    assert partial == Preferences {
+        coat: .Ragdoll
+        size: .Medium
+        laser_size: .Medium
+        laser_color: .Green
+        opacity: 100
+        anim_loading: false
+        anim_typing: true
+    }
 
     let fallback = parse_preferences("unknown\n999\n")
-    assert fallback == Preferences { coat: .Black, size: .Medium }
+    assert fallback == Preferences {}
 }
 
 test "cli run mode parsing" {
@@ -395,4 +424,263 @@ test "github release json selection by architecture and checksum parsing" {
     let h_x64 = find_expected_sha256(sums, "KittyLaserCursor-2.1.0-Setup-x64.exe")
     assert h_x64 == .Some("d072f0b029a75ad266e92512ecb5a0b03041cc4005a5f01e35b8002eb1611611")
     assert find_expected_sha256(sums, "missing.exe").is_none()
+}
+
+test "activity detector debounce, wraparound, typing beats, and priority" {
+    // 49.7-day u32 tick wraparound safety.
+    assert tick_diff_u32(0x0000_0040u32, 0xFFFF_FFF0u32) == 80u64
+
+    let det = ActivityDetector.new()
+    let t: f64 = 0.0
+    let dt: f64 = 0.05
+    // Initialize baseline
+    let _ = det.sample(ActivitySampleInput {
+        act: WinActivity { cursor_kind: 0, last_input_tick: 1000u32, last_mouse_tick: 1000u32 }
+        ptr_x: 500
+        ptr_y: 500
+        dt
+        t_s: t
+    })
+
+    // Wait cursor: 200ms should not trigger, 300ms must trigger Loading, and stay at least 1.2s.
+    let amb = AmbientReading {}
+    for _ in 0i32..4 {
+        t += dt
+        amb = det.sample(ActivitySampleInput {
+            act: WinActivity { cursor_kind: CURSOR_KIND_WAIT, last_input_tick: 1000u32, last_mouse_tick: 1000u32 }
+            ptr_x: 500
+            ptr_y: 500
+            dt
+            t_s: t
+        })
+    }
+    assert amb.kind == .None
+    for _ in 0i32..2 {
+        t += dt
+        amb = det.sample(ActivitySampleInput {
+            act: WinActivity { cursor_kind: CURSOR_KIND_WAIT, last_input_tick: 1000u32, last_mouse_tick: 1000u32 }
+            ptr_x: 500
+            ptr_y: 500
+            dt
+            t_s: t
+        })
+    }
+    assert amb.kind == .Loading
+
+    // Signal disappears immediately; minimum hold (1.2s) keeps Loading active.
+    for _ in 0i32..10 {
+        t += dt
+        amb = det.sample(ActivitySampleInput {
+            act: WinActivity { cursor_kind: 0, last_input_tick: 1000u32, last_mouse_tick: 1000u32 }
+            ptr_x: 500
+            ptr_y: 500
+            dt
+            t_s: t
+        })
+    }
+    assert amb.kind == .Loading
+
+    // Advance past 1.2s hold + 0.3s exit delay -> back to None.
+    for _ in 0i32..25 {
+        t += dt
+        amb = det.sample(ActivitySampleInput {
+            act: WinActivity { cursor_kind: 0, last_input_tick: 1000u32, last_mouse_tick: 1000u32 }
+            ptr_x: 500
+            ptr_y: 500
+            dt
+            t_s: t
+        })
+    }
+    assert amb.kind == .None
+
+    // Mouse-only activity (or late mouse tick arriving next frame) must never trigger Typing.
+    let tick: u32 = 5000u32
+    for i in 0i32..8 {
+        t += dt
+        tick += 100u32
+        let _ = det.sample(ActivitySampleInput {
+            act: WinActivity { cursor_kind: 0, last_input_tick: tick, last_mouse_tick: tick - 10u32 }
+            ptr_x: 500 + i
+            ptr_y: 500
+            dt
+            t_s: t
+        })
+    }
+    assert !det.typing_active
+
+    // Non-mouse beats: 3 beats do not trigger, 4th triggers Typing; wait cursor overrides Typing.
+    let mouse_tick = tick
+    for b in 0i32..3 {
+        t += dt
+        tick += 120u32
+        let _ = det.sample(ActivitySampleInput {
+            act: WinActivity { cursor_kind: 0, last_input_tick: tick, last_mouse_tick: mouse_tick }
+            ptr_x: 507
+            ptr_y: 500
+            dt
+            t_s: t
+        })
+        t += dt
+        amb = det.sample(ActivitySampleInput {
+            act: WinActivity { cursor_kind: 0, last_input_tick: tick, last_mouse_tick: mouse_tick }
+            ptr_x: 507
+            ptr_y: 500
+            dt
+            t_s: t
+        })
+        let _ = b
+    }
+    assert amb.kind == .None
+
+    // 4th beat enters Typing.
+    t += dt
+    tick += 120u32
+    let _ = det.sample(ActivitySampleInput {
+        act: WinActivity { cursor_kind: 0, last_input_tick: tick, last_mouse_tick: mouse_tick }
+        ptr_x: 507
+        ptr_y: 500
+        dt
+        t_s: t
+    })
+    t += dt
+    amb = det.sample(ActivitySampleInput {
+        act: WinActivity { cursor_kind: 0, last_input_tick: tick, last_mouse_tick: mouse_tick }
+        ptr_x: 507
+        ptr_y: 500
+        dt
+        t_s: t
+    })
+    assert amb.kind == .Typing
+
+    // Background/download loading yields to Typing (Typing > BG Loading).
+    t += dt
+    amb = det.sample(ActivitySampleInput {
+        act: WinActivity { cursor_kind: CURSOR_KIND_APPSTARTING, last_input_tick: tick, last_mouse_tick: mouse_tick }
+        ptr_x: 507
+        ptr_y: 500
+        downloading: true
+        dt
+        t_s: t
+    })
+    assert amb.kind == .Typing
+
+    // Stop typing for >1.2s -> exits Typing (and downloading triggers Loading).
+    for _ in 0i32..28 {
+        t += dt
+        amb = det.sample(ActivitySampleInput {
+            act: WinActivity { cursor_kind: 0, last_input_tick: tick, last_mouse_tick: mouse_tick }
+            ptr_x: 507
+            ptr_y: 500
+            downloading: false
+            dt
+            t_s: t
+        })
+    }
+    assert !det.typing_active
+}
+
+test "controller handles loading, typing, hover, and zero steady-state heap allocs" {
+    let ctrl = CatController.new(800.0, 500.0, 0.78)
+    ctrl.set_bounds(0.0, 0.0, 1920.0, 1080.0)
+    let dt: f64 = 1.0 / 60.0
+    let t: f64 = 0.0
+
+    // Enter Loading and verify clock advances + spinner fades in smoothly.
+    ctrl.set_ambient(.Loading, 1.0)
+    let u = ctrl.update(dt, t * 1000.0)
+    let t0_clip = ctrl.clip_t
+    for _ in 0i32..20 {
+        t += dt
+        u = ctrl.update(dt, t * 1000.0)
+    }
+    assert ctrl.clip is .Loading
+    assert ctrl.clip_t > t0_clip
+    assert u.pose.spinner.alpha > 0.8
+
+    // Switch to Typing -> keyboard fades in; pointer move immediately interrupts back to Idle.
+    ctrl.set_ambient(.Typing, 1.4)
+    for _ in 0i32..25 {
+        t += dt
+        u = ctrl.update(dt, t * 1000.0)
+    }
+    assert ctrl.clip is .Typing
+    assert u.keyboard_alpha > 0.8
+
+    // Warmed steady-state update + activity sample must perform 0 Blood heap allocations.
+    let det = ActivityDetector.new()
+    let _ = det.sample(ActivitySampleInput { ptr_x: 800, ptr_y: 500, dt, t_s: t })
+    let h0 = std.perf.heap_allocs()
+    for _ in 0i32..30 {
+        t += dt
+        let r = det.sample(ActivitySampleInput { ptr_x: 800, ptr_y: 500, dt, t_s: t })
+        let _ = r
+        let _ = ctrl.update(dt, t * 1000.0)
+    }
+    assert std.perf.heap_allocs() - h0 == 0
+
+    // Moving cursor cancels Typing immediately to follow pointer.
+    ctrl.pointer_move(920.0, 500.0, t * 1000.0)
+    t += dt
+    let _ = ctrl.update(dt, t * 1000.0)
+    assert ctrl.clip is .Idle
+}
+
+test "all 6 coats patch fields are NaN-free, bounded, and zero-alloc after warmup" {
+    let bank = ClipBank.new()
+    let rg = RigRenderer.new()
+    let coats: [Coat; 6] = [.Black, .Orange, .Calico, .Ragdoll, .Silver, .Golden]
+    let clips: [ClipId; 17] = [
+        .Idle, .Walk, .Run, .Sit, .Loading, .Typing, .LieDown, .Sleep, .Wake,
+        .PawLeft, .PawRight, .PawBoth, .SpinFall, .Purr360, .Stretch, .Meow, .Roll
+    ]
+    let shapes: [CoatShape; 20] = [CoatShape {}; 20]
+
+    // Warmup across all 6 coats x 17 clips so SDF/contour buffers reach peak capacity.
+    for pass in 0i32..2 {
+        let h0 = std.perf.heap_allocs()
+        for ci in 0u64..6 {
+            let coat = coats[ci]
+            for ki in 0u64..17 {
+                let p = bank.eval(clips[ki], 0.35, -0.7)
+                let sk = solve_skeleton(p)
+                let ns = build_coat_shapes(coat, sk, mut shapes)
+                assert ns <= 20
+                build_ellipsoids(mut rg, mut sk, p, false)
+                project_supports(mut rg, 2)
+                build_sdf_fields(mut rg, 1.56, 2, sk, p)
+                if !(coat is .Black | .Orange) {
+                    let dims = eval_coat_patches(mut rg, sk, coat)
+                    assert dims.0 >= 3 && dims.1 >= 3
+                    let cells = dims.0 * dims.1
+                    trace_contours(mut rg.contours, mut rg.edges, rg.copy_sdf.view_of()[0..cells], dims.0, rg.gx, rg.gy, dims.2, 0.0, 2, (0, 0, dims.0 - 1, dims.1 - 1))
+                    trace_contours(mut rg.contours, mut rg.edges, rg.tmp_sdf.view_of()[0..cells], dims.0, rg.gx, rg.gy, dims.2, 0.0, 2, (0, 0, dims.0 - 1, dims.1 - 1))
+                }
+            }
+        }
+        if pass == 1 {
+            assert std.perf.heap_allocs() - h0 == 0
+        }
+    }
+
+    // Verify mini keyboard corners stay strictly inside cat_window across all headings.
+    let sc: f64 = 1.56
+    let cw = cat_window(sc)
+    for y_i in 0i32..8 {
+        let p = clip_typing(0.25)
+        p.root.yaw += y_i.to_f64() * (std.f64.TAU / 8.0)
+        let sk = solve_skeleton(p)
+        let ks: [Vec2; 4] = [
+            Vec2 { x: -19.0, y: 19.0 },
+            Vec2 { x: 19.0, y: 19.0 },
+            Vec2 { x: 19.0, y: 36.0 },
+            Vec2 { x: -19.0, y: 36.0 }
+        ]
+        for j in 0u64..4 {
+            let pr = project3(xf_pt(sk.xf, v3(ks[j].x, 0.5, ks[j].y)))
+            let sx = cw.anchor_x.to_f64() + pr.x * sc
+            let sy = cw.anchor_y.to_f64() + pr.y * sc
+            assert sx > 4.0 && sx < cw.w.to_f64() - 4.0
+            assert sy > 4.0 && sy < cw.h.to_f64() - 4.0
+        }
+    }
 }

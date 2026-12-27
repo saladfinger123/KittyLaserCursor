@@ -516,6 +516,7 @@ pub struct RimScratch {
 
 /// Reusable SDF & ellipsoid workspace so per-frame rendering avoids heap churn.
 pub struct RigRenderer {
+    pub keyboard_alpha: f64
     pub count: u64
     pub chains: Vec<ChainRange>
     pub part: Vec<i32>
@@ -575,6 +576,7 @@ pub fn RigRenderer.new() -> RigRenderer {
         ds[i] = std.f64.sin(ang)
     }
     RigRenderer {
+        keyboard_alpha: 0.0
         count: 0
         chains: Vec.with_capacity(16)
         part: Vec.filled<i32>(MAX_ELLIPSOIDS, 0)
@@ -1888,16 +1890,330 @@ priv fn draw_orange_stripes(rg: RigRenderer, mut bs: BandScratch, canvas: u64, s
     }
 }
 
-priv fn draw_face(rg: RigRenderer, canvas: u64, sk: Skeleton, p: Pose, coat: Coat, px_scale: f64, hi: bool) needs { Win32 } {
+@derive(Copy, Eq)
+priv enum PatternKind {
+    Solid
+    Tabby
+    Patches
+}
+
+@derive(Copy)
+priv struct CoatStyle {
+    fur: u32
+    rim: u32
+    patch_a: u32
+    patch_b: u32
+    eye: u32
+    lid: u32
+    iris: u32
+    pupil: u32
+    mouth: u32
+    spinner: u32
+    nose: u32
+    pattern: PatternKind
+    outline: bool
+    filled_iris: bool
+    show_nose: bool
+}
+
+priv fn coat_style(coat: Coat) -> CoatStyle {
+    match coat {
+        .Black => CoatStyle {
+            fur: COL_INK
+            rim: COL_RIM_BLACK
+            patch_a: COL_INK
+            patch_b: COL_INK
+            eye: COL_AMBER
+            lid: COL_AMBER
+            iris: COL_AMBER
+            pupil: COL_INK
+            mouth: COL_MOUTH_BLACK
+            spinner: COL_AMBER
+            nose: COL_INK
+            pattern: .Solid
+            outline: false
+            filled_iris: false
+            show_nose: false
+        }
+        .Orange => CoatStyle {
+            fur: COL_ORANGE_FUR
+            rim: COL_ORANGE_RIM
+            patch_a: COL_ORANGE_FUR
+            patch_b: COL_ORANGE_FUR
+            eye: COL_ORANGE_EYE
+            lid: COL_ORANGE_LID
+            iris: COL_ORANGE_PUPIL
+            pupil: COL_ORANGE_PUPIL
+            mouth: COL_MOUTH_ORANGE
+            spinner: COL_ORANGE_EYE
+            nose: COL_ORANGE_RIM
+            pattern: .Tabby
+            outline: false
+            filled_iris: false
+            show_nose: false
+        }
+        .Calico => CoatStyle {
+            fur: 0xF8F2E6
+            rim: 0x6E5A4C
+            patch_a: 0xE58A35
+            patch_b: 0x2B2624
+            eye: 0x2A1D16
+            lid: 0x2A1D16
+            iris: 0xE0A83A
+            pupil: 0x17110E
+            mouth: COL_MOUTH_ORANGE
+            spinner: 0x5B4639
+            nose: 0xE29288
+            pattern: .Patches
+            outline: true
+            filled_iris: true
+            show_nose: true
+        }
+        .Ragdoll => CoatStyle {
+            fur: 0xF0E4D0
+            rim: 0x6B5546
+            patch_a: 0x5B4235
+            patch_b: 0xFFFDF8
+            eye: 0x2A1D16
+            lid: 0x2A1D16
+            iris: 0x4F9BE0
+            pupil: 0x17110E
+            mouth: COL_MOUTH_ORANGE
+            spinner: 0x4F9BE0
+            nose: 0x4A352A
+            pattern: .Patches
+            outline: true
+            filled_iris: true
+            show_nose: true
+        }
+        .Silver => CoatStyle {
+            fur: 0xE3E7E8
+            rim: 0x5B6468
+            patch_a: 0x9AA4A8
+            patch_b: 0xFAFBFB
+            eye: 0x2A1D16
+            lid: 0x2A1D16
+            iris: 0x55A868
+            pupil: 0x17110E
+            mouth: COL_MOUTH_ORANGE
+            spinner: 0x4C5559
+            nose: 0xD98B84
+            pattern: .Patches
+            outline: true
+            filled_iris: true
+            show_nose: true
+        }
+        .Golden => CoatStyle {
+            fur: 0xEBC582
+            rim: 0x7A4E1E
+            patch_a: 0xBE8440
+            patch_b: 0xFBEBCB
+            eye: 0x2A1D16
+            lid: 0x2A1D16
+            iris: 0x4FA35C
+            pupil: 0x17110E
+            mouth: COL_MOUTH_ORANGE
+            spinner: 0x6B4419
+            nose: 0xD9867B
+            pattern: .Patches
+            outline: true
+            filled_iris: true
+            show_nose: true
+        }
+    }
+}
+
+@derive(Copy)
+pub struct CoatShape {
+    pub group: i32 = -1
+    pub layer: i32 = 0
+    pub plane: bool = false
+    pub c: Vec3 = Vec3 {}
+    pub r: f64 = 0.0
+}
+
+/// Build bone-anchored 3D coat color shapes on stack (zero heap allocations).
+pub fn build_coat_shapes(coat: Coat, sk: Skeleton, mut out: [CoatShape; 20]) -> u64 {
+    let n: u64 = 0
+    let f = v3_nrm(v3_sub(sk.chest, sk.pelvis), v3(0.0, 0.0, 1.0))
+    let sd = v3_cross(sk.back, f)
+    let r = 15.0 + 3.0 * sk.up
+    let legs: [Vec3; 4] = [sk.leg_fl.paw, sk.leg_fr.paw, sk.leg_bl.paw, sk.leg_br.paw]
+    match coat {
+        .Calico => {
+            out[n] = CoatShape { group: 6, layer: 0, c: head_pt(sk, 17.0, 16.0, 6.0), r: 14.5 }; n += 1
+            out[n] = CoatShape { group: 6, layer: 1, c: head_pt(sk, -17.0, 15.0, 3.0), r: 14.0 }; n += 1
+            out[n] = CoatShape { group: 7, layer: 0, c: sk.head, r: 200.0 }; n += 1
+            out[n] = CoatShape { group: 8, layer: 1, c: sk.head, r: 200.0 }; n += 1
+            out[n] = CoatShape { group: 0, layer: 0, c: v3_add(v3_add(sk.pelvis, sk.back, r * 0.6), sd, r * 0.6), r: 13.0 }; n += 1
+            out[n] = CoatShape { group: 0, layer: 1, c: v3_add(v3_add(sk.mid, sk.back, r * 0.7), sd, -r * 0.7), r: 12.0 }; n += 1
+            out[n] = CoatShape { group: 0, layer: 1, c: v3_add(v3_add(sk.chest, sk.back, r * 0.7), sd, r * 0.8), r: 10.0 }; n += 1
+            out[n] = CoatShape { group: 5, layer: 0, c: sk.tail[4], r: 24.0 }; n += 1
+            out[n] = CoatShape { group: 5, layer: 1, c: sk.tail[12], r: 15.0 }; n += 1
+            out[n] = CoatShape { group: 3, layer: 0, c: sk.leg_bl.hip, r: 12.0 }; n += 1
+        }
+        .Ragdoll => {
+            out[n] = CoatShape { group: 6, layer: 0, c: head_pt(sk, 0.0, 1.0, 22.0), r: 16.5 }; n += 1
+            out[n] = CoatShape { group: 7, layer: 0, c: sk.head, r: 200.0 }; n += 1
+            out[n] = CoatShape { group: 8, layer: 0, c: sk.head, r: 200.0 }; n += 1
+            out[n] = CoatShape { group: 5, layer: 0, c: sk.head, r: 400.0 }; n += 1
+            for i in 0u64..4 {
+                out[n] = CoatShape { group: 1 + i.to_i32(), layer: 0, c: legs[i], r: 12.8 }; n += 1
+                out[n] = CoatShape { group: 1 + i.to_i32(), layer: 1, c: v3_add(legs[i], v3(0.0, 1.0, 0.0), -2.2), r: 8.2 }; n += 1
+            }
+            out[n] = CoatShape { group: 0, layer: 1, c: v3_add(v3_add(sk.chest, f, 10.0), sk.back, -8.0), r: 14.5 }; n += 1
+        }
+        .Silver | .Golden => {
+            // Smooth shaded saddle along spine + chest/muzzle highlight + ear/tail tips.
+            out[n] = CoatShape { group: 0, layer: 0, plane: true, c: v3_add(sk.mid, sk.back, r * 0.42), r: 0.0 }; n += 1
+            out[n] = CoatShape { group: 0, layer: 1, c: v3_add(v3_add(sk.chest, f, 10.0), sk.back, -8.0), r: 14.5 }; n += 1
+            out[n] = CoatShape { group: 6, layer: 0, c: head_pt(sk, 0.0, 24.0, -4.0), r: 15.0 }; n += 1
+            out[n] = CoatShape { group: 6, layer: 1, c: head_pt(sk, 0.0, -11.0, 20.0), r: 10.8 }; n += 1
+            out[n] = CoatShape { group: 7, layer: 0, c: sk.ear_l_tip, r: 11.2 }; n += 1
+            out[n] = CoatShape { group: 8, layer: 0, c: sk.ear_r_tip, r: 11.2 }; n += 1
+            out[n] = CoatShape { group: 5, layer: 0, c: sk.tail[12], r: 13.5 }; n += 1
+            for i in 0u64..4 {
+                out[n] = CoatShape { group: 1 + i.to_i32(), layer: 1, c: legs[i], r: 8.2 }; n += 1
+            }
+        }
+        .Black | .Orange => ()
+    }
+    n
+}
+
+/// Evaluate 2x-downsampled visible-surface coat patch fields into `copy_sdf` (layer A) and
+/// `tmp_sdf` (layer B) with zero heap allocations.
+pub fn eval_coat_patches(mut rg: RigRenderer, sk: Skeleton, coat: Coat) -> (u64, u64, f64) {
+    let shapes: [CoatShape; 20] = [CoatShape {}; 20]
+    let ns = build_coat_shapes(coat, sk, mut shapes)
+    let k: u64 = 2
+    let gw2 = (rg.gw + k - 1) / k + 1
+    let gh2 = (rg.gh + k - 1) / k + 1
+    let gs2 = rg.gs * k.to_f64()
+    let cells = gw2 * gh2
+    if cells > rg.grid_cap || ns == 0 {
+        return (0, 0, gs2)
+    }
+    let n = rg.count
+    for r in 0..gh2 {
+        let py = rg.gy + r.to_f64() * gs2
+        let sr = if r * k < rg.gh { r * k } else { rg.gh - 1 }
+        for c in 0..gw2 {
+            let i = r * gw2 + c
+            rg.copy_sdf[i] = 6.0
+            rg.tmp_sdf[i] = 6.0
+            if r == 0 || c == 0 || r + 1 == gh2 || c + 1 == gw2 { continue }
+            let sc = if c * k < rg.gw { c * k } else { rg.gw - 1 }
+            if rg.sum_sdf[sr * rg.gw + sc] > 2.0 + gs2 { continue }
+            let px = rg.gx + c.to_f64() * gs2
+            let best: f64 = -1e9
+            let bt: f64 = -1e9
+            let win: u64 = 0
+            let z_w: f64 = 0.0
+            for e in 0..n {
+                let dx = px - rg.vx[e]
+                let dy = py - rg.vy[e]
+                if bt > 0.0 && dx * dx + dy * dy > rg.rad2[e] { continue }
+                let t = 1.0 - (dx * dx * rg.inv_xx[e] + 2.0 * dx * dy * rg.inv_xy[e] + dy * dy * rg.inv_yy[e])
+                if t > 0.0 {
+                    let z = rg.vz[e] + rg.wv[e] * dx + rg.hv[e] * dy + std.f64.sqrt(t * rg.z_rem[e])
+                    if z > best { best = z; win = e; bt = t; z_w = z }
+                } else if bt <= 0.0 && t > bt {
+                    bt = t; win = e; z_w = rg.vz[e] + rg.wv[e] * dx + rg.hv[e] * dy
+                }
+            }
+            let g = rg.part[win]
+            let pt = v3(px, z_w * SIN_ELEV - py * COS_ELEV, z_w * COS_ELEV + py * SIN_ELEV)
+            for s in 0..ns {
+                let sh = shapes[s]
+                if sh.group != g { continue }
+                let q = v3_sub(pt, sh.c)
+                let d = clamp_f64(if sh.plane { -v3_dot(q, sk.back) } else { v3_len(q) - sh.r }, -6.0, 6.0)
+                if sh.layer == 0 {
+                    rg.copy_sdf[i] = std.f64.min(rg.copy_sdf[i], d)
+                } else {
+                    rg.tmp_sdf[i] = std.f64.min(rg.tmp_sdf[i], d)
+                }
+            }
+        }
+    }
+    (gw2, gh2, gs2)
+}
+
+priv fn draw_coat_patches(mut rg: RigRenderer, canvas: u64, sk: Skeleton, coat: Coat, style: CoatStyle) needs { Win32 } {
+    let dims = eval_coat_patches(mut rg, sk, coat)
+    let gw2 = dims.0
+    let gh2 = dims.1
+    let gs2 = dims.2
+    if gw2 < 3 || gh2 < 3 { return }
+    let cells = gw2 * gh2
+    trace_contours(mut rg.contours, mut rg.edges, rg.copy_sdf.view_of()[0..cells], gw2, rg.gx, rg.gy, gs2, 0.0, 2, (0, 0, gw2 - 1, gh2 - 1))
+    if rg.contours.ends.len() > 0 {
+        path_smooth_contours(canvas, rg.contours)
+        Win32.d2d_fill(canvas, style.patch_a, 1.0, 0)
+    }
+    trace_contours(mut rg.contours, mut rg.edges, rg.tmp_sdf.view_of()[0..cells], gw2, rg.gx, rg.gy, gs2, 0.0, 2, (0, 0, gw2 - 1, gh2 - 1))
+    if rg.contours.ends.len() > 0 {
+        path_smooth_contours(canvas, rg.contours)
+        Win32.d2d_fill(canvas, style.patch_b, 1.0, 0)
+    }
+}
+
+priv fn draw_spinner(rg: RigRenderer, canvas: u64, sk: Skeleton, sp: SpinnerPose, col: u32) needs { Win32 } {
+    if sp.alpha <= 0.01 { return }
+    let base_a = Win32.d2d_get_alpha(canvas)
+    for i in 0i32..8 {
+        let u = i.to_f64() / 8.0
+        let ang = (sp.phase - u) * std.f64.TAU
+        let d = skull_decal(rg, sk, 0.0, 0.88, 0.6, std.f64.cos(ang) * 5.2, -std.f64.sin(ang) * 5.2)
+        if !d.ok { continue }
+        Win32.d2d_set_alpha(canvas, base_a * sp.alpha * (1.0 - 0.85 * u))
+        Win32.d2d_path_begin(canvas)
+        Win32.d2d_ellipse(canvas, d.u, d.v, 1.25, 1.25)
+        Win32.d2d_fill(canvas, col, 1.0, 0)
+    }
+    Win32.d2d_set_alpha(canvas, base_a)
+}
+
+priv fn ground_quad(canvas: u64, sk: Skeleton, y: f64, x0: f64, z0: f64, x1: f64, z1: f64) needs { Win32 } {
+    let pts: [Vec2; 4] = [Vec2 { x: x0, y: z0 }, Vec2 { x: x1, y: z0 }, Vec2 { x: x1, y: z1 }, Vec2 { x: x0, y: z1 }]
+    for i in 0u64..4 {
+        let q = project3(xf_pt(sk.xf, v3(pts[i].x, y, pts[i].y)))
+        if i == 0 { Win32.d2d_move_to(canvas, q.x, q.y) } else { Win32.d2d_line_to(canvas, q.x, q.y) }
+    }
+    Win32.d2d_close_path(canvas)
+}
+
+priv fn draw_keyboard(canvas: u64, sk: Skeleton, a: f64) needs { Win32 } {
+    if a <= 0.01 { return }
+    let base_a = Win32.d2d_get_alpha(canvas)
+    Win32.d2d_set_alpha(canvas, base_a * a)
+    Win32.d2d_path_begin(canvas)
+    ground_quad(canvas, sk, 0.5, -19.0, 19.0, 19.0, 36.0)
+    Win32.d2d_stroke(canvas, COL_STICKER, 1.0, 5.0)
+    Win32.d2d_fill(canvas, 0x4B5563, 1.0, 0)
+    Win32.d2d_path_begin(canvas)
+    for r in 0i32..3 {
+        for k in 0i32..6 {
+            let x = -16.8 + k.to_f64() * 5.7
+            let z = 20.8 + r.to_f64() * 4.9
+            ground_quad(canvas, sk, 1.2, x, z, x + 4.5, z + 3.6)
+        }
+    }
+    Win32.d2d_fill(canvas, 0xE5E7EB, 1.0, 0)
+    Win32.d2d_set_alpha(canvas, base_a)
+}
+
+priv fn draw_face(rg: RigRenderer, canvas: u64, sk: Skeleton, p: Pose, style: CoatStyle, px_scale: f64, hi: bool) needs { Win32 } {
     let min_w = 0.95 / px_scale
     let base_a = Win32.d2d_get_alpha(canvas)
     let open = clamp_f64(p.eyes.open, 0.0, 1.25)
     let happy = clamp_f64(p.eyes.happy, 0.0, 1.0)
     let dizzy = clamp_f64(p.eyes.dizzy, 0.0, 1.0)
-    let is_orange = coat.is_orange()
-    let eye_col = if is_orange { COL_ORANGE_EYE } else { COL_AMBER }
+    let is_tabby = style.pattern is .Tabby
+    let eye_col = style.eye
     let buf: [DecalPt; 45] = [DecalPt {}; 45]
-    let lid_col = if is_orange { COL_ORANGE_LID } else { COL_AMBER }
+    let lid_col = style.lid
 
     for si in 0i32..2 {
         let j = if si == 0 { 1.0 } else { -1.0 }
@@ -1942,7 +2258,7 @@ priv fn draw_face(rg: RigRenderer, canvas: u64, sk: Skeleton, p: Pose, coat: Coa
                 buf[i.to_u64()] = skull_decal(rg, sk, az, el, 0.3, lx, ly)
             }
             let pts = buf[0..n_pts.to_u64()]
-            if is_orange && shut <= 0.5 {
+            if (is_tabby || style.filled_iris) && shut <= 0.5 {
                 let ok_cnt: u64 = 0
                 Win32.d2d_path_begin(canvas)
                 for i in 0..pts.len() {
@@ -1954,13 +2270,42 @@ priv fn draw_face(rg: RigRenderer, canvas: u64, sk: Skeleton, p: Pose, coat: Coa
                 }
                 if ok_cnt > 5 {
                     Win32.d2d_close_path(canvas)
-                    Win32.d2d_fill(canvas, COL_ORANGE_PUPIL, 1.0, 0)
+                    Win32.d2d_fill(canvas, style.iris, 1.0, 0)
+                }
+                if style.filled_iris {
+                    let q = skull_decal(rg, sk, az, el, 0.3, 0.0, 0.0)
+                    if q.ok {
+                        Win32.d2d_path_begin(canvas)
+                        Win32.d2d_ellipse(canvas, q.u, q.v, 2.0 * clamp_f64(q.f, 0.3, 1.0), 3.3 * std.f64.min(1.0, ba))
+                        Win32.d2d_fill(canvas, style.pupil, 1.0, 0)
+                    }
                 }
             }
             stroke_decal(canvas, pts, true, EYE_W * mix(1.0, 1.12, happy), min_w, col)
         }
     }
     Win32.d2d_set_alpha(canvas, base_a)
+
+    // Tiny triangular nose on light-colored coats for clearer facial contrast.
+    if style.show_nose {
+        let nc = skull_decal(rg, sk, 0.0, -0.08, 0.45, 0.0, 0.0)
+        let nw = smoothstep(0.12, 0.3, nc.f)
+        if nw > 0.0 {
+            let nl = skull_decal(rg, sk, 0.0, -0.08, 0.45, -2.0, 1.0)
+            let nr = skull_decal(rg, sk, 0.0, -0.08, 0.45, 2.0, 1.0)
+            let nb = skull_decal(rg, sk, 0.0, -0.08, 0.45, 0.0, -1.6)
+            if nl.ok && nr.ok && nb.ok {
+                Win32.d2d_set_alpha(canvas, base_a * nw)
+                Win32.d2d_path_begin(canvas)
+                Win32.d2d_move_to(canvas, nl.u, nl.v)
+                Win32.d2d_line_to(canvas, nr.u, nr.v)
+                Win32.d2d_line_to(canvas, nb.u, nb.v)
+                Win32.d2d_close_path(canvas)
+                Win32.d2d_fill(canvas, style.nose, 1.0, 0)
+                Win32.d2d_set_alpha(canvas, base_a)
+            }
+        }
+    }
 
     // Open Meow mouth (throat + tongue + tiny fangs).
     let mouth_o = clamp_f64(p.mouth_open, 0.0, 1.15)
@@ -1990,7 +2335,7 @@ priv fn draw_face(rg: RigRenderer, canvas: u64, sk: Skeleton, p: Pose, coat: Coa
             }
             if ok_m >= 3 {
                 Win32.d2d_close_path(canvas)
-                Win32.d2d_fill(canvas, if is_orange { COL_MOUTH_ORANGE } else { COL_MOUTH_BLACK }, 1.0, 0)
+                Win32.d2d_fill(canvas, style.mouth, 1.0, 0)
             }
 
             // Tongue
@@ -2071,9 +2416,9 @@ priv fn reset_f64(mut v: Vec<f64>, n: u64) {
     for _ in 0..n { v.push(0.0) }
 }
 
-priv fn draw_rim(mut rg: RigRenderer, canvas: u64, px_scale: f64, sk: Skeleton, coat: Coat) needs { Win32 } {
+priv fn draw_rim(mut rg: RigRenderer, canvas: u64, px_scale: f64, sk: Skeleton, style: CoatStyle) needs { Win32 } {
     let width = std.f64.max(0.85, 1.0 / px_scale)
-    let rim_col = if coat.is_orange() { COL_ORANGE_RIM } else { COL_RIM_BLACK }
+    let rim_col = style.rim
     let tip_l = project3(sk.ear_l_tip)
     let tip_r = project3(sk.ear_r_tip)
     let cap = rg.grid_cap
@@ -2529,6 +2874,7 @@ pub fn RigRenderer.draw(
 
     draw_shadow(mut rg, canvas, p, hi)
     draw_fx(canvas, sk, p, false)
+    draw_keyboard(canvas, sk, rg.keyboard_alpha)
 
     if hi {
         build_ellipsoids(mut rg, mut sk, p, true)
@@ -2542,26 +2888,43 @@ pub fn RigRenderer.draw(
     Win32.d2d_fill(canvas, COL_STICKER, 1.0, 0)
 
     // Fur silhouette.
+    let style = coat_style(coat)
     trace_silhouette(mut rg, 0.0, 1)
     path_smooth_contours(canvas, rg.contours)
-    let fur_col = if coat.is_orange() { COL_ORANGE_FUR } else { COL_INK }
-    Win32.d2d_fill(canvas, fur_col, 1.0, 0)
+    Win32.d2d_fill(canvas, style.fur, 1.0, 0)
 
-    // Clipped orange tabby stripes.
-    if coat.is_orange() {
-        Win32.d2d_save(canvas)
-        Win32.d2d_clip(canvas, 0)
-        let band = std.mem.replace(mut rg.band, BandScratch { run: [], arc_l: [], side_a: [], side_b: [] })
-        draw_orange_stripes(rg, mut band, canvas, sk, p, hi)
-        rg.band = move band
-        Win32.d2d_restore(canvas)
+    // Clipped coat markings (tabby stripes for orange; visible-surface patch field for calico/ragdoll/silver/golden).
+    match style.pattern {
+        .Tabby => {
+            Win32.d2d_save(canvas)
+            Win32.d2d_clip(canvas, 0)
+            let band = std.mem.replace(mut rg.band, BandScratch { run: [], arc_l: [], side_a: [], side_b: [] })
+            draw_orange_stripes(rg, mut band, canvas, sk, p, hi)
+            rg.band = move band
+            Win32.d2d_restore(canvas)
+        }
+        .Patches => {
+            Win32.d2d_save(canvas)
+            Win32.d2d_clip(canvas, 0)
+            draw_coat_patches(mut rg, canvas, sk, coat, style)
+            Win32.d2d_restore(canvas)
+            if style.outline {
+                trace_silhouette(mut rg, 0.0, 1)
+                path_smooth_contours(canvas, rg.contours)
+                Win32.d2d_stroke(canvas, style.rim, 1.0, 0.9)
+            }
+        }
+        .Solid => ()
     }
 
-    // Eyes & Meow mouth.
-    draw_face(rg, canvas, sk, p, coat, scale, hi)
+    // Eyes, nose & Meow mouth.
+    draw_face(rg, canvas, sk, p, style, scale, hi)
+
+    // Forehead loading spinner dots.
+    draw_spinner(rg, canvas, sk, p.spinner, style.spinner)
 
     // Depth-occluded rim shading.
-    draw_rim(mut rg, canvas, scale, sk, coat)
+    draw_rim(mut rg, canvas, scale, sk, style)
 
     // Front FX (stars, Zzz, hearts, meow bubble, paw impacts).
     draw_fx(canvas, sk, p, true)

@@ -16,6 +16,7 @@ pub enum ClipId {
     Run
     Sit
     Loading
+    Typing
     LieDown
     Sleep
     Wake
@@ -36,6 +37,7 @@ pub fn ClipId.duration(id: ClipId) -> f64 {
         .Run => 0.44
         .Sit => 4.0
         .Loading => 3.2
+        .Typing => 0.8
         .LieDown => 2.1
         .Sleep => 3.6
         .Wake => 2.8
@@ -52,7 +54,7 @@ pub fn ClipId.duration(id: ClipId) -> f64 {
 
 pub fn ClipId.is_loop(id: ClipId) -> bool {
     match id {
-        .Idle | .Walk | .Run | .Sit | .Loading | .Sleep | .Stretch | .Roll => true
+        .Idle | .Walk | .Run | .Sit | .Loading | .Typing | .Sleep | .Stretch | .Roll => true
         .LieDown | .Wake | .PawLeft | .PawRight | .PawBoth | .SpinFall | .Purr360 | .Meow => false
     }
 }
@@ -1222,6 +1224,7 @@ pub fn ClipBank.eval(bank: ClipBank, id: ClipId, a: f64, yaw: f64) -> Pose {
         .Run => clip_run(a)
         .Sit => clip_sit(a)
         .Loading => clip_loading(a)
+        .Typing => clip_typing(a)
         .LieDown => {
             let t = bank.lie_down_seq.eval(a)
             t.eyes.open *= 1.0 - bump(a, 0.33, 0.045)
@@ -1365,4 +1368,32 @@ pub fn ClipBank.eval(bank: ClipBank, id: ClipId, a: f64, yaw: f64) -> Pose {
         }
         .Roll => clip_roll(a)
     }
+}
+
+pub fn clip_typing(a: f64) -> Pose {
+    let t = sit_base()
+    let l = bump(frac(a * 2.0), 0.25, 0.25)
+    let r = bump(frac(a * 2.0), 0.75, 0.25)
+    t.head.yaw = 0.0
+    t.head.roll = 0.03 * (l - r)
+    t.head.pitch = 0.12 - 0.03 * (l + r)
+    t.head.y = 51.0 + 0.8 * (l + r)
+    t.head.z = 17.0
+    t.chest.y = 28.0
+    t.chest.z = 9.0
+    t.chest.roll += 0.03 * (l - r)
+    t.leg_fl.x = 9.5
+    t.leg_fr.x = -9.5
+    t.leg_fl.z = 37.0
+    t.leg_fr.z = 37.0
+    t.leg_fl.y = 1.8 + 13.0 * l
+    t.leg_fr.y = 1.8 + 13.0 * r
+    t.leg_fl.curl = 0.25 * l
+    t.leg_fr.curl = 0.25 * r
+    t.eyes.look_y = -0.35
+    t.eyes.open = 1.0 - bump(a, 0.9, 0.05)
+    t.ear_l.pitch += 5.0 * DEG * l
+    t.ear_r.pitch += 5.0 * DEG * r
+    t.tail.curl_side += 8.0 * DEG * sin_turn(a)
+    t
 }

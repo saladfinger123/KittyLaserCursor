@@ -1,7 +1,7 @@
 Package {
     name: "catcursor"
     entry: "catcursor.main"
-    version: "2.0.1"
+    version: "2.1.0"
     ffi: Ffi {
         symbols: ["win_*", "d2d_*"]
         windows: Link {

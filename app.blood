@@ -39,7 +39,7 @@ priv fn adaptive_period(u: CatUpdate, yarn_active: bool) -> f64 {
     if yarn_active { return FRAME_INTERVAL }
     if u.is_sleeping { return 1.0 / 12.0 }
     if u.is_sitting { return 1.0 / 20.0 }
-    if u.is_lying { return 1.0 / 30.0 }
+    if u.is_lying || u.is_ambient { return 1.0 / 30.0 }
     FRAME_INTERVAL
 }
 
@@ -88,8 +88,6 @@ pub fn run_app(benchmark: bool) -> u8 needs { Win32, std.sys.Env, std.sys.Fs } {
     }
 
     let prefs = load_preferences()
-    let coat = prefs.coat
-    let cat_size = prefs.size
     let cat_hwnd = Win32.windows_cat_hwnd(win_ctx)
     let yarn_hwnd = Win32.windows_yarn_hwnd(win_ctx)
     let guard_handle: u64 = if benchmark { 0 } else { Win32.laser_guard_handle(laser_handle) }
@@ -105,10 +103,15 @@ pub fn run_app(benchmark: bool) -> u8 needs { Win32, std.sys.Env, std.sys.Fs } {
     let cur_w = (wm0.right - wm0.left).to_f64()
     let cur_h = (wm0.bottom - wm0.top).to_f64()
 
-    let ctrl = CatController.new(wp0.x.to_f64() - cur_left, wp0.y.to_f64() - cur_top, cat_render_scale(cur_dpi, cat_size))
+    if !benchmark {
+        let _ = Win32.laser_configure(laser_handle, prefs.laser_size.percent(), prefs.laser_color.rgb(), cur_dpi)
+    }
+
+    let ctrl = CatController.new(wp0.x.to_f64() - cur_left, wp0.y.to_f64() - cur_top, cat_render_scale(cur_dpi, prefs.size))
     ctrl.set_bounds(cur_left, cur_top, cur_w, cur_h)
     let rig = RigRenderer.new()
     let yarn = YarnBall.new()
+    let activity = ActivityDetector.new()
 
     let cat_visible = false
     let yarn_visible = false
@@ -194,14 +197,18 @@ pub fn run_app(benchmark: bool) -> u8 needs { Win32, std.sys.Env, std.sys.Fs } {
                 toggled = true
             } else if ev.kind == EVENT_TRAY_RIGHT_CLICK {
                 let autostart_on = Win32.autostart_get()
-                let cmd = Win32.show_context_menu(
-                    win_ctx,
-                    if coat.is_orange() { 1 } else { 0 },
-                    cat_size.pixels(),
-                    if paused { 1 } else { 0 },
-                    autostart_on,
-                    APP_VERSION
-                )
+                let menu_st = WinMenuState {
+                    coat_id: prefs.coat.id()
+                    size_px: prefs.size.pixels()
+                    opacity: prefs.opacity
+                    laser_size_pct: prefs.laser_size.percent()
+                    laser_color_id: prefs.laser_color.id()
+                    anim_loading: if prefs.anim_loading { 1 } else { 0 }
+                    anim_typing: if prefs.anim_typing { 1 } else { 0 }
+                    is_paused: if paused { 1 } else { 0 }
+                    autostart_on
+                }
+                let cmd = Win32.show_context_menu(win_ctx, menu_st, APP_VERSION)
                 if cmd == MENU_TOGGLE_PAUSE {
                     paused = !paused
                     toggled = true
@@ -219,23 +226,96 @@ pub fn run_app(benchmark: bool) -> u8 needs { Win32, std.sys.Env, std.sys.Fs } {
                         Win32.show_info_box("检查更新", "正在检查或下载更新，请稍候。")
                     }
                 } else if cmd == MENU_COAT_BLACK {
-                    coat = .Black
-                    let _ = save_preferences(Preferences { coat, size: cat_size })
+                    prefs.coat = .Black
+                    let _ = save_preferences(prefs)
                 } else if cmd == MENU_COAT_ORANGE {
-                    coat = .Orange
-                    let _ = save_preferences(Preferences { coat, size: cat_size })
+                    prefs.coat = .Orange
+                    let _ = save_preferences(prefs)
+                } else if cmd == MENU_COAT_CALICO {
+                    prefs.coat = .Calico
+                    let _ = save_preferences(prefs)
+                } else if cmd == MENU_COAT_RAGDOLL {
+                    prefs.coat = .Ragdoll
+                    let _ = save_preferences(prefs)
+                } else if cmd == MENU_COAT_SILVER {
+                    prefs.coat = .Silver
+                    let _ = save_preferences(prefs)
+                } else if cmd == MENU_COAT_GOLDEN {
+                    prefs.coat = .Golden
+                    let _ = save_preferences(prefs)
                 } else if cmd == MENU_SIZE_SMALL {
-                    cat_size = .Small
-                    ctrl.set_scale(cat_render_scale(cur_dpi, cat_size))
-                    let _ = save_preferences(Preferences { coat, size: cat_size })
+                    prefs.size = .Small
+                    ctrl.set_scale(cat_render_scale(cur_dpi, prefs.size))
+                    let _ = save_preferences(prefs)
                 } else if cmd == MENU_SIZE_MEDIUM {
-                    cat_size = .Medium
-                    ctrl.set_scale(cat_render_scale(cur_dpi, cat_size))
-                    let _ = save_preferences(Preferences { coat, size: cat_size })
+                    prefs.size = .Medium
+                    ctrl.set_scale(cat_render_scale(cur_dpi, prefs.size))
+                    let _ = save_preferences(prefs)
                 } else if cmd == MENU_SIZE_LARGE {
-                    cat_size = .Large
-                    ctrl.set_scale(cat_render_scale(cur_dpi, cat_size))
-                    let _ = save_preferences(Preferences { coat, size: cat_size })
+                    prefs.size = .Large
+                    ctrl.set_scale(cat_render_scale(cur_dpi, prefs.size))
+                    let _ = save_preferences(prefs)
+                } else if cmd == MENU_OPACITY_100 {
+                    prefs.opacity = 100
+                    let _ = save_preferences(prefs)
+                } else if cmd == MENU_OPACITY_85 {
+                    prefs.opacity = 85
+                    let _ = save_preferences(prefs)
+                } else if cmd == MENU_OPACITY_70 {
+                    prefs.opacity = 70
+                    let _ = save_preferences(prefs)
+                } else if cmd == MENU_OPACITY_55 {
+                    prefs.opacity = 55
+                    let _ = save_preferences(prefs)
+                } else if cmd == MENU_OPACITY_40 {
+                    prefs.opacity = 40
+                    let _ = save_preferences(prefs)
+                } else if cmd == MENU_LASER_SMALL {
+                    prefs.laser_size = .Small
+                    if !benchmark { let _ = Win32.laser_configure(laser_handle, prefs.laser_size.percent(), prefs.laser_color.rgb(), cur_dpi) }
+                    let _ = save_preferences(prefs)
+                } else if cmd == MENU_LASER_MEDIUM {
+                    prefs.laser_size = .Medium
+                    if !benchmark { let _ = Win32.laser_configure(laser_handle, prefs.laser_size.percent(), prefs.laser_color.rgb(), cur_dpi) }
+                    let _ = save_preferences(prefs)
+                } else if cmd == MENU_LASER_LARGE {
+                    prefs.laser_size = .Large
+                    if !benchmark { let _ = Win32.laser_configure(laser_handle, prefs.laser_size.percent(), prefs.laser_color.rgb(), cur_dpi) }
+                    let _ = save_preferences(prefs)
+                } else if cmd == MENU_LASER_RED {
+                    prefs.laser_color = .Red
+                    if !benchmark { let _ = Win32.laser_configure(laser_handle, prefs.laser_size.percent(), prefs.laser_color.rgb(), cur_dpi) }
+                    let _ = save_preferences(prefs)
+                } else if cmd == MENU_LASER_GREEN {
+                    prefs.laser_color = .Green
+                    if !benchmark { let _ = Win32.laser_configure(laser_handle, prefs.laser_size.percent(), prefs.laser_color.rgb(), cur_dpi) }
+                    let _ = save_preferences(prefs)
+                } else if cmd == MENU_LASER_BLUE {
+                    prefs.laser_color = .Blue
+                    if !benchmark { let _ = Win32.laser_configure(laser_handle, prefs.laser_size.percent(), prefs.laser_color.rgb(), cur_dpi) }
+                    let _ = save_preferences(prefs)
+                } else if cmd == MENU_LASER_PURPLE {
+                    prefs.laser_color = .Purple
+                    if !benchmark { let _ = Win32.laser_configure(laser_handle, prefs.laser_size.percent(), prefs.laser_color.rgb(), cur_dpi) }
+                    let _ = save_preferences(prefs)
+                } else if cmd == MENU_LASER_ORANGE {
+                    prefs.laser_color = .Orange
+                    if !benchmark { let _ = Win32.laser_configure(laser_handle, prefs.laser_size.percent(), prefs.laser_color.rgb(), cur_dpi) }
+                    let _ = save_preferences(prefs)
+                } else if cmd == MENU_TOGGLE_ANIM_LOADING {
+                    prefs.anim_loading = !prefs.anim_loading
+                    if !prefs.anim_loading && !prefs.anim_typing {
+                        activity.reset()
+                        ctrl.set_ambient(.None, 1.0)
+                    }
+                    let _ = save_preferences(prefs)
+                } else if cmd == MENU_TOGGLE_ANIM_TYPING {
+                    prefs.anim_typing = !prefs.anim_typing
+                    if !prefs.anim_loading && !prefs.anim_typing {
+                        activity.reset()
+                        ctrl.set_ambient(.None, 1.0)
+                    }
+                    let _ = save_preferences(prefs)
                 }
                 dirty = true
             } else if ev.kind == EVENT_UPDATE_CHECK_DONE {
@@ -338,6 +418,8 @@ pub fn run_app(benchmark: bool) -> u8 needs { Win32, std.sys.Env, std.sys.Fs } {
             let _ = Win32.set_pointer_capture(win_ctx, if paused { 0 } else { 1 })
             if paused {
                 shown_tip = "KittyLaserCursor · 已暂停"
+                activity.reset()
+                ctrl.set_ambient(.None, 1.0)
                 let _ = Win32.laser_set(laser_handle, 0)
                 if cat_visible { Win32.layer_hide(cat_hwnd); cat_visible = false }
                 if yarn_visible { Win32.layer_hide(yarn_hwnd); yarn_visible = false }
@@ -387,7 +469,19 @@ pub fn run_app(benchmark: bool) -> u8 needs { Win32, std.sys.Env, std.sys.Fs } {
                         ctrl.drop()
                         yarn.release(t)
                     }
-                    coat = if t >= 7.0 { .Orange } else { .Black }
+                    prefs.coat = if t < 1.8 {
+                        .Black
+                    } else if t < 3.4 {
+                        .Orange
+                    } else if t < 5.0 {
+                        .Calico
+                    } else if t < 6.6 {
+                        .Ragdoll
+                    } else if t < 8.2 {
+                        .Silver
+                    } else {
+                        .Golden
+                    }
                     if t >= 8.0 && !bench_rolled {
                         bench_rolled = true
                         ctrl.scroll(0.0, 480.0, t * 1000.0)
@@ -423,13 +517,17 @@ pub fn run_app(benchmark: bool) -> u8 needs { Win32, std.sys.Env, std.sys.Fs } {
                     || (wm.right - wm.left).to_f64() != cur_w
                     || (wm.bottom - wm.top).to_f64() != cur_h
                 if moved_screen && wm.handle != 0 {
+                    let prev_dpi = cur_dpi
                     cur_mon_handle = wm.handle
                     cur_dpi = if wm.dpi > 0.0 { wm.dpi } else { 1.0 }
                     cur_left = wm.left.to_f64()
                     cur_top = wm.top.to_f64()
                     cur_w = (wm.right - wm.left).to_f64()
                     cur_h = (wm.bottom - wm.top).to_f64()
-                    ctrl.teleport_monitor(px, py, cat_render_scale(cur_dpi, cat_size), cur_left, cur_top, cur_w, cur_h)
+                    ctrl.teleport_monitor(px, py, cat_render_scale(cur_dpi, prefs.size), cur_left, cur_top, cur_w, cur_h)
+                    if !benchmark && cur_dpi != prev_dpi {
+                        let _ = Win32.laser_configure(laser_handle, prefs.laser_size.percent(), prefs.laser_color.rgb(), cur_dpi)
+                    }
                     yarn.active = false
                     yarn.held = false
                     if dragging {
@@ -439,6 +537,25 @@ pub fn run_app(benchmark: bool) -> u8 needs { Win32, std.sys.Env, std.sys.Fs } {
                 }
 
                 let dt = clamp_f64(t - last, 0.001, 0.05)
+                if !benchmark && (prefs.anim_loading || prefs.anim_typing) {
+                    let act = WinActivity {}
+                    if Win32.sample_activity(win_ctx, mut act) != 0 {
+                        let amb = activity.sample(ActivitySampleInput {
+                            act
+                            ptr_x: wp.x
+                            ptr_y: wp.y
+                            mouse_down: held || Win32.is_left_button_down() != 0
+                            downloading: downloading_update
+                            allow_loading: prefs.anim_loading
+                            allow_typing: prefs.anim_typing
+                            dt
+                            t_s: t
+                        })
+                        ctrl.set_ambient(amb.kind, amb.rate)
+                    }
+                } else if !benchmark {
+                    ctrl.set_ambient(.None, 1.0)
+                }
                 let upd = ctrl.update(dt, t * 1000.0)
 
                 // Update & render 3D yarn ball when active.
@@ -466,12 +583,13 @@ pub fn run_app(benchmark: bool) -> u8 needs { Win32, std.sys.Env, std.sys.Fs } {
                     let yw = yarn.window()
                     let y_wx = std.f64.round(yarn.x).to_i32() - yw.anchor_x
                     let y_wy = std.f64.round(yarn.z * SIN_ELEV).to_i32() - yw.anchor_y
-                    let y_alpha: i32 = if yarn.held {
+                    let base_y_alpha: i32 = if yarn.held {
                         255
                     } else {
                         let fade = std.f64.min(1.0, (0.9 - (t - yarn.released_at)) / 0.5)
                         clamp_f64(255.0 * fade, 0.0, 255.0).to_i32()
                     }
+                    let y_alpha = (base_y_alpha * prefs.opacity + 50) / 100
                     if Win32.d2d_begin(yarn_canvas, yw.w, yw.h) == 0 { failed = true; break }
                     yarn.draw(yarn_canvas, y_wx.to_f64(), y_wy.to_f64())
                     if Win32.d2d_end_present(yarn_canvas, yarn_hwnd, y_wx, y_wy, y_alpha, if !yarn_visible { 1 } else { 0 }) == 0 {
@@ -493,10 +611,12 @@ pub fn run_app(benchmark: bool) -> u8 needs { Win32, std.sys.Env, std.sys.Fs } {
                 let cw = cat_window(upd.scale)
                 let win_x = std.f64.round(upd.x).to_i32() - cw.anchor_x
                 let win_y = std.f64.round(upd.y).to_i32() - cw.anchor_y
+                let cat_alpha = (255 * prefs.opacity + 50) / 100
 
                 if Win32.d2d_begin(cat_canvas, cw.w, cw.h) == 0 { failed = true; break }
-                rig.draw(cat_canvas, upd.pose, coat, cw.anchor_x.to_f64(), cw.anchor_y.to_f64(), upd.scale)
-                if Win32.d2d_end_present(cat_canvas, cat_hwnd, win_x, win_y, 255, if !cat_visible { 1 } else { 0 }) == 0 {
+                rig.keyboard_alpha = upd.keyboard_alpha
+                rig.draw(cat_canvas, upd.pose, prefs.coat, cw.anchor_x.to_f64(), cw.anchor_y.to_f64(), upd.scale)
+                if Win32.d2d_end_present(cat_canvas, cat_hwnd, win_x, win_y, cat_alpha, if !cat_visible { 1 } else { 0 }) == 0 {
                     failed = true
                     break
                 }

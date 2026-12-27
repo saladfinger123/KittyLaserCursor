@@ -163,13 +163,13 @@ public static class PeResourceEmbedder {
 }
 "@
     }
-    for ($attempt = 1; $attempt -le 5; $attempt++) {
+    for ($attempt = 1; $attempt -le 12; $attempt++) {
         try {
             [PeResourceEmbedder]::Embed($ExeFile, $IcoFile, $ManifestFile)
             return
         } catch {
-            if ($attempt -eq 5) { throw }
-            Start-Sleep -Milliseconds (250 * $attempt)
+            if ($attempt -eq 12) { throw }
+            Start-Sleep -Milliseconds (300 * $attempt)
         }
     }
 }

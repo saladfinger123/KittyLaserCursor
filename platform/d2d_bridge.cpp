@@ -75,6 +75,24 @@ struct WinEvent {
     int32_t delta_y;
 };
 
+struct WinMenuState {
+    int32_t coat_id;
+    int32_t size_px;
+    int32_t opacity;
+    int32_t laser_size_pct;
+    int32_t laser_color_id;
+    int32_t anim_loading;
+    int32_t anim_typing;
+    int32_t is_paused;
+    int32_t autostart_on;
+};
+
+struct WinActivity {
+    int32_t cursor_kind;
+    uint32_t last_input_tick;
+    uint32_t last_mouse_tick;
+};
+
 enum EventKind : int32_t {
     EV_NONE = 0,
     EV_MOUSE_MOVE = 1,
@@ -117,6 +135,9 @@ struct LaserCtx {
     HCURSOR dot = nullptr;
     HCURSOR blank = nullptr;
     int32_t mode = 0;
+    int32_t cur_n = 0;
+    int32_t cur_size_pct = 100;
+    uint32_t cur_rgb = 0xFF0000u;
 };
 
 struct WindowCtx {
@@ -131,6 +152,11 @@ struct WindowCtx {
     HANDLE poll_timer = nullptr;
     int32_t pointer_burst = 0;
     int32_t raw_input_on = 0;
+    HCURSOR hc_wait = nullptr;
+    HCURSOR hc_appstarting = nullptr;
+    HCURSOR hc_hand = nullptr;
+    HCURSOR hc_ibeam = nullptr;
+    uint32_t last_mouse_tick = 0;
     WinEvent queue[kEventQueueCap]{};
     uint32_t q_head = 0;
     uint32_t q_tail = 0;
@@ -486,9 +512,32 @@ HICON load_embedded_tray_icon() {
     return LoadIconW(nullptr, IDI_APPLICATION);
 }
 
-HCURSOR make_laser_cursor(bool hidden) {
-    int n = GetSystemMetrics(SM_CXCURSOR);
+double smooth_ramp(double e0, double e1, double x) {
+    double t = (x - e0) / (e1 - e0);
+    if (t <= 0.0) return 0.0;
+    if (t >= 1.0) return 1.0;
+    return t * t * (3.0 - 2.0 * t);
+}
+
+int cursor_metric_for_dpi(double dpi_scale) {
+    int n = 0;
+    if (dpi_scale > 0.0) {
+        UINT dpi = static_cast<UINT>(std::lround(dpi_scale * 96.0));
+        if (dpi < 96) dpi = 96;
+        if (dpi > 480) dpi = 480;
+        n = GetSystemMetricsForDpi(SM_CXCURSOR, dpi);
+    }
+    if (n <= 0) n = GetSystemMetrics(SM_CXCURSOR);
     if (n <= 0) n = 32;
+    return n;
+}
+
+HCURSOR make_laser_cursor(bool hidden, int n, int32_t size_pct, uint32_t rgb) {
+    if (n <= 0) n = 32;
+    if (size_pct < 50) size_pct = 50;
+    if (size_pct > 135) size_pct = 135;
+    double scale = static_cast<double>(size_pct) / 100.0;
+
     BITMAPINFO bi{};
     bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     bi.bmiHeader.biWidth = n;
@@ -514,20 +563,36 @@ HCURSOR make_laser_cursor(bool hidden) {
 
     auto* px = static_cast<uint32_t*>(data);
     double half = static_cast<double>(n / 2);
+    double base_r = static_cast<double>((rgb >> 16) & 0xFFu);
+    double base_g = static_cast<double>((rgb >> 8) & 0xFFu);
+    double base_b = static_cast<double>(rgb & 0xFFu);
     for (int y = 0; y < n; y++) {
         for (int x = 0; x < n; x++) {
-            double r = std::hypot(static_cast<double>(x) - half, static_cast<double>(y) - half) * 32.0 / static_cast<double>(n);
-            int a = 0;
-            if (!hidden) {
-                if (r <= 5.0) {
-                    a = 255;
-                } else {
-                    double v = (12.0 - r) * 17.0;
-                    a = v > 0.0 ? static_cast<int>(v) : 0;
-                }
+            if (hidden) {
+                px[y * n + x] = 0;
+                continue;
             }
-            int w = (r < 1.1 || (r > 3.5 && r <= 5.0)) ? a : 0;
-            px[y * n + x] = (static_cast<uint32_t>(a) << 24) | (static_cast<uint32_t>(a) << 16) | (static_cast<uint32_t>(w) << 8) | static_cast<uint32_t>(w);
+            double r = std::hypot(static_cast<double>(x) - half, static_cast<double>(y) - half)
+                * 32.0 / static_cast<double>(n) / scale;
+            int a = 0;
+            if (r <= 5.0) {
+                a = 255;
+            } else {
+                double v = (12.0 - r) * 17.0;
+                a = v > 0.0 ? static_cast<int>(v) : 0;
+                if (a > 255) a = 255;
+            }
+            if (a <= 0) {
+                px[y * n + x] = 0;
+                continue;
+            }
+            double core = 1.0 - smooth_ramp(0.85, 1.45, r);
+            double ring = smooth_ramp(3.2, 3.75, r) * (1.0 - smooth_ramp(4.65, 5.2, r));
+            double wt = core > ring ? core : ring;
+            uint32_t cr = static_cast<uint32_t>(std::lround(base_r + (255.0 - base_r) * wt));
+            uint32_t cg = static_cast<uint32_t>(std::lround(base_g + (255.0 - base_g) * wt));
+            uint32_t cb = static_cast<uint32_t>(std::lround(base_b + (255.0 - base_b) * wt));
+            px[y * n + x] = (static_cast<uint32_t>(a) << 24) | (cr << 16) | (cg << 8) | cb;
         }
     }
 
@@ -552,6 +617,8 @@ void handle_raw_input(WindowCtx* ctx, HRAWINPUT hraw) {
 
     USHORT f = ri.data.mouse.usButtonFlags;
     if (!f && ri.data.mouse.lLastX == 0 && ri.data.mouse.lLastY == 0) return;
+
+    ctx->last_mouse_tick = GetTickCount();
 
     POINT pt{0, 0};
     GetCursorPos(&pt);
@@ -666,8 +733,12 @@ uint64_t win_laser_init(void) {
     auto* ctx = new (std::nothrow) LaserCtx();
     if (!ctx) return 0;
 
-    ctx->dot = make_laser_cursor(false);
-    ctx->blank = make_laser_cursor(true);
+    int n = cursor_metric_for_dpi(0.0);
+    ctx->cur_n = n;
+    ctx->cur_size_pct = 100;
+    ctx->cur_rgb = 0xFF0000u;
+    ctx->dot = make_laser_cursor(false, n, ctx->cur_size_pct, ctx->cur_rgb);
+    ctx->blank = make_laser_cursor(true, n, 100, 0);
     if (!ctx->dot || !ctx->blank) {
         if (ctx->dot) DestroyCursor(ctx->dot);
         if (ctx->blank) DestroyCursor(ctx->blank);
@@ -733,6 +804,39 @@ uint64_t win_laser_guard_handle(uint64_t laser_handle) {
     return ctx ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ctx->guard)) : 0;
 }
 
+int32_t win_laser_configure(uint64_t laser_handle, int32_t size_pct, uint32_t rgb, double dpi_scale) {
+    auto* ctx = reinterpret_cast<LaserCtx*>(static_cast<uintptr_t>(laser_handle));
+    if (!ctx) return 0;
+    int n = cursor_metric_for_dpi(dpi_scale);
+    if (ctx->cur_n == n && ctx->cur_size_pct == size_pct && ctx->cur_rgb == rgb) {
+        return 1;
+    }
+    HCURSOR next_dot = make_laser_cursor(false, n, size_pct, rgb);
+    if (!next_dot) return 0;
+    HCURSOR next_blank = nullptr;
+    bool rebuild_blank = (n != ctx->cur_n);
+    if (rebuild_blank) {
+        next_blank = make_laser_cursor(true, n, 100, 0);
+        if (!next_blank) {
+            DestroyCursor(next_dot);
+            return 0;
+        }
+    }
+    DestroyCursor(ctx->dot);
+    ctx->dot = next_dot;
+    if (rebuild_blank) {
+        DestroyCursor(ctx->blank);
+        ctx->blank = next_blank;
+    }
+    ctx->cur_n = n;
+    ctx->cur_size_pct = size_pct;
+    ctx->cur_rgb = rgb;
+    if (ctx->mode == 1 || (ctx->mode == 2 && rebuild_blank)) {
+        ctx->mode = -1;
+    }
+    return 1;
+}
+
 int32_t win_laser_set(uint64_t laser_handle, int32_t target) {
     auto* ctx = reinterpret_cast<LaserCtx*>(static_cast<uintptr_t>(laser_handle));
     if (!ctx) return 0;
@@ -746,7 +850,6 @@ int32_t win_laser_set(uint64_t laser_handle, int32_t target) {
         return 0;
     }
     SetEvent(ctx->active);
-    ctx->mode = target;
     static const DWORD cursor_ids[] = {
         32512, 32513, 32514, 32515, 32516,
         32642, 32643, 32644, 32645, 32646,
@@ -755,12 +858,17 @@ int32_t win_laser_set(uint64_t laser_handle, int32_t target) {
     HCURSOR src = (target == 2) ? ctx->blank : ctx->dot;
     for (DWORD id : cursor_ids) {
         HCURSOR copy = CopyCursor(src);
-        if (!copy) return 0;
+        if (!copy) {
+            ctx->mode = -1;
+            return 0;
+        }
         if (!SetSystemCursor(copy, id)) {
             DestroyCursor(copy);
+            ctx->mode = -1;
             return 0;
         }
     }
+    ctx->mode = target;
     return 1;
 }
 
@@ -818,6 +926,11 @@ uint64_t win_windows_init(int32_t benchmark) {
 
     ctx->updater = std::make_shared<UpdateSlot>();
     ctx->updater->notify_hwnd = ctx->control;
+    ctx->hc_wait = LoadCursorW(nullptr, IDC_WAIT);
+    ctx->hc_appstarting = LoadCursorW(nullptr, IDC_APPSTARTING);
+    ctx->hc_hand = LoadCursorW(nullptr, IDC_HAND);
+    ctx->hc_ibeam = LoadCursorW(nullptr, IDC_IBEAM);
+    ctx->last_mouse_tick = GetTickCount();
 
     if (!benchmark) {
         ctx->poll_timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
@@ -940,6 +1053,30 @@ int32_t win_monitor_from_point(int32_t x, int32_t y, WinMonitor* out) {
     return 1;
 }
 
+int32_t win_sample_activity(uint64_t ctx_handle, WinActivity* out) {
+    auto* ctx = reinterpret_cast<WindowCtx*>(static_cast<uintptr_t>(ctx_handle));
+    if (!ctx || !out) return 0;
+    out->cursor_kind = 0;
+    out->last_input_tick = 0;
+    out->last_mouse_tick = ctx->last_mouse_tick;
+
+    CURSORINFO ci{};
+    ci.cbSize = sizeof(ci);
+    if (GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) && ci.hCursor) {
+        if (ci.hCursor == ctx->hc_wait) out->cursor_kind = 1;
+        else if (ci.hCursor == ctx->hc_appstarting) out->cursor_kind = 2;
+        else if (ci.hCursor == ctx->hc_hand) out->cursor_kind = 3;
+        else if (ci.hCursor == ctx->hc_ibeam) out->cursor_kind = 4;
+    }
+
+    LASTINPUTINFO lii{};
+    lii.cbSize = sizeof(lii);
+    if (GetLastInputInfo(&lii)) {
+        out->last_input_tick = lii.dwTime;
+    }
+    return 1;
+}
+
 void win_layer_hide(uint64_t hwnd_val) {
     HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(hwnd_val));
     if (hwnd) ShowWindow(hwnd, SW_HIDE);
@@ -970,39 +1107,90 @@ int32_t win_tray_readd(uint64_t ctx_handle) {
 
 int32_t win_show_context_menu(
     uint64_t ctx_handle,
-    int32_t is_orange,
-    int32_t size_px,
-    int32_t is_paused,
-    int32_t autostart_on,
+    const WinMenuState* st,
     const uint8_t* ver_ptr,
     size_t ver_len
 ) {
     auto* ctx = reinterpret_cast<WindowCtx*>(static_cast<uintptr_t>(ctx_handle));
-    if (!ctx) return 0;
+    if (!ctx || !st) return 0;
     HMENU m = CreatePopupMenu();
     if (!m) return 0;
 
     wchar_t ver_w[32];
     utf8_to_wide(ver_ptr, ver_len, ver_w, 32);
     wchar_t update_label[96];
-    swprintf(update_label, 96, L"\x68C0\x67E5\x66F4\x65B0 (v%ls)...", ver_w[0] ? ver_w : L"2.0.0");
+    swprintf(update_label, 96, L"\x68C0\x67E5\x66F4\x65B0 (v%ls)...", ver_w[0] ? ver_w : L"2.1.0");
 
-    AppendMenuW(m, MF_STRING | (!is_orange ? MF_CHECKED : 0), 1, L"\x9ED1\x732B");
-    AppendMenuW(m, MF_STRING | (is_orange ? MF_CHECKED : 0), 2, L"\x6A58\x732B");
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING | (size_px == 55 ? MF_CHECKED : 0), 55, L"\x5C0F");
-    AppendMenuW(m, MF_STRING | (size_px == 78 ? MF_CHECKED : 0), 78, L"\x4E2D");
-    AppendMenuW(m, MF_STRING | (size_px == 116 ? MF_CHECKED : 0), 116, L"\x5927");
+    // 猫咪花色 ▸
+    HMENU coat_menu = CreatePopupMenu();
+    if (coat_menu) {
+        AppendMenuW(coat_menu, MF_STRING | (st->coat_id == 0 ? MF_CHECKED : 0), 1, L"\x9ED1\x732B");
+        AppendMenuW(coat_menu, MF_STRING | (st->coat_id == 1 ? MF_CHECKED : 0), 2, L"\x6A58\x732B");
+        AppendMenuW(coat_menu, MF_STRING | (st->coat_id == 2 ? MF_CHECKED : 0), 201, L"\x4E09\x82B1");
+        AppendMenuW(coat_menu, MF_STRING | (st->coat_id == 3 ? MF_CHECKED : 0), 202, L"\x5E03\x5076");
+        AppendMenuW(coat_menu, MF_STRING | (st->coat_id == 4 ? MF_CHECKED : 0), 203, L"\x94F6\x6E10\x5C42");
+        AppendMenuW(coat_menu, MF_STRING | (st->coat_id == 5 ? MF_CHECKED : 0), 204, L"\x91D1\x6E10\x5C42");
+        AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(coat_menu), L"\x732B\x54AA\x82B1\x8272");
+    }
+
+    // 猫咪大小 ▸
+    HMENU size_menu = CreatePopupMenu();
+    if (size_menu) {
+        AppendMenuW(size_menu, MF_STRING | (st->size_px == 55 ? MF_CHECKED : 0), 55, L"\x5C0F");
+        AppendMenuW(size_menu, MF_STRING | (st->size_px == 78 ? MF_CHECKED : 0), 78, L"\x4E2D");
+        AppendMenuW(size_menu, MF_STRING | (st->size_px == 116 ? MF_CHECKED : 0), 116, L"\x5927");
+        AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(size_menu), L"\x732B\x54AA\x5927\x5C0F");
+    }
+
+    // 猫咪透明度 ▸
+    HMENU opacity_menu = CreatePopupMenu();
+    if (opacity_menu) {
+        AppendMenuW(opacity_menu, MF_STRING | (st->opacity == 100 ? MF_CHECKED : 0), 300, L"100%");
+        AppendMenuW(opacity_menu, MF_STRING | (st->opacity == 85 ? MF_CHECKED : 0), 301, L"85%");
+        AppendMenuW(opacity_menu, MF_STRING | (st->opacity == 70 ? MF_CHECKED : 0), 302, L"70%");
+        AppendMenuW(opacity_menu, MF_STRING | (st->opacity == 55 ? MF_CHECKED : 0), 303, L"55%");
+        AppendMenuW(opacity_menu, MF_STRING | (st->opacity == 40 ? MF_CHECKED : 0), 304, L"40%");
+        AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(opacity_menu), L"\x732B\x54AA\x900F\x660E\x5EA6");
+    }
+
+    // 激光笔大小 ▸
+    HMENU laser_size_menu = CreatePopupMenu();
+    if (laser_size_menu) {
+        AppendMenuW(laser_size_menu, MF_STRING | (st->laser_size_pct == 70 ? MF_CHECKED : 0), 401, L"\x5C0F");
+        AppendMenuW(laser_size_menu, MF_STRING | (st->laser_size_pct == 100 ? MF_CHECKED : 0), 402, L"\x4E2D");
+        AppendMenuW(laser_size_menu, MF_STRING | (st->laser_size_pct == 130 ? MF_CHECKED : 0), 403, L"\x5927");
+        AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(laser_size_menu), L"\x6FC0\x5149\x7B14\x5927\x5C0F");
+    }
+
+    // 激光笔颜色 ▸
+    HMENU laser_color_menu = CreatePopupMenu();
+    if (laser_color_menu) {
+        AppendMenuW(laser_color_menu, MF_STRING | (st->laser_color_id == 0 ? MF_CHECKED : 0), 501, L"\x7EA2\x8272");
+        AppendMenuW(laser_color_menu, MF_STRING | (st->laser_color_id == 1 ? MF_CHECKED : 0), 502, L"\x7EFF\x8272");
+        AppendMenuW(laser_color_menu, MF_STRING | (st->laser_color_id == 2 ? MF_CHECKED : 0), 503, L"\x84DD\x8272");
+        AppendMenuW(laser_color_menu, MF_STRING | (st->laser_color_id == 3 ? MF_CHECKED : 0), 504, L"\x7D2B\x8272");
+        AppendMenuW(laser_color_menu, MF_STRING | (st->laser_color_id == 4 ? MF_CHECKED : 0), 505, L"\x6A59\x8272");
+        AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(laser_color_menu), L"\x6FC0\x5149\x7B14\x989C\x8272");
+    }
+
+    // 状态动画 ▸
+    HMENU anim_menu = CreatePopupMenu();
+    if (anim_menu) {
+        AppendMenuW(anim_menu, MF_STRING | (st->anim_loading ? MF_CHECKED : 0), 601, L"\x8F7D\x5165\x4E2D");
+        AppendMenuW(anim_menu, MF_STRING | (st->anim_typing ? MF_CHECKED : 0), 602, L"\x6253\x5B57\x4E2D");
+        AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(anim_menu), L"\x72B6\x6001\x52A8\x753B");
+    }
+
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, 5, L"\x55B5\x4E00\x58F0 (Meow!)");
-    AppendMenuW(m, MF_STRING | (autostart_on ? MF_CHECKED : 0), 6, L"\x5F00\x673A\x81EA\x52A8\x542F\x52A8");
+    AppendMenuW(m, MF_STRING | (st->autostart_on ? MF_CHECKED : 0), 6, L"\x5F00\x673A\x81EA\x52A8\x542F\x52A8");
     AppendMenuW(m, MF_STRING, 7, update_label);
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(
         m,
         MF_STRING,
         3,
-        is_paused
+        st->is_paused
             ? L"\x6062\x590D KittyLaserCursor"
             : L"\x6682\x505C\x5E76\x6062\x590D\x7CFB\x7EDF\x6307\x9488"
     );
@@ -1092,7 +1280,7 @@ bool winhttp_fetch_bytes(const std::wstring& url, size_t max_bytes, std::string&
     if (uc.nScheme != INTERNET_SCHEME_HTTPS) return false;
 
     HINTERNET hSession = WinHttpOpen(
-        L"KittyLaserCursor/2.0.1",
+        L"KittyLaserCursor/2.1.0",
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
         WINHTTP_NO_PROXY_NAME,
         WINHTTP_NO_PROXY_BYPASS,
@@ -1236,7 +1424,7 @@ bool winhttp_download_installer(
     DeleteFileW(part_path.c_str());
 
     HINTERNET hSession = WinHttpOpen(
-        L"KittyLaserCursor/2.0.1",
+        L"KittyLaserCursor/2.1.0",
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
         WINHTTP_NO_PROXY_NAME,
         WINHTTP_NO_PROXY_BYPASS,

@@ -4,6 +4,10 @@ namespace catcursor
 pub enum Coat {
     Black
     Orange
+    Calico
+    Ragdoll
+    Silver
+    Golden
 }
 
 @derive(Copy, Eq, Show)
@@ -13,10 +17,31 @@ pub enum CatSize {
     Large
 }
 
+@derive(Copy, Eq, Show)
+pub enum LaserSize {
+    Small
+    Medium
+    Large
+}
+
+@derive(Copy, Eq, Show)
+pub enum LaserColor {
+    Red
+    Green
+    Blue
+    Purple
+    Orange
+}
+
 @derive(Copy, Eq)
 pub struct Preferences {
     pub coat: Coat = .Black
     pub size: CatSize = .Medium
+    pub laser_size: LaserSize = .Medium
+    pub laser_color: LaserColor = .Red
+    pub opacity: i32 = 100
+    pub anim_loading: bool = true
+    pub anim_typing: bool = true
 }
 
 pub fn CatSize.pixels(s: CatSize) -> i32 {
@@ -43,6 +68,39 @@ pub fn Coat.as_str(c: Coat) -> str {
     match c {
         .Black => "black"
         .Orange => "orange"
+        .Calico => "calico"
+        .Ragdoll => "ragdoll"
+        .Silver => "silver"
+        .Golden => "golden"
+    }
+}
+
+pub fn Coat.from_str(s: str) -> Option<Coat> {
+    if s == "black" {
+        .Some(.Black)
+    } else if s == "orange" {
+        .Some(.Orange)
+    } else if s == "calico" {
+        .Some(.Calico)
+    } else if s == "ragdoll" {
+        .Some(.Ragdoll)
+    } else if s == "silver" {
+        .Some(.Silver)
+    } else if s == "golden" {
+        .Some(.Golden)
+    } else {
+        .None
+    }
+}
+
+pub fn Coat.id(c: Coat) -> i32 {
+    match c {
+        .Black => 0
+        .Orange => 1
+        .Calico => 2
+        .Ragdoll => 3
+        .Silver => 4
+        .Golden => 5
     }
 }
 
@@ -50,17 +108,115 @@ pub fn Coat.is_orange(c: Coat) -> bool {
     c is .Orange
 }
 
-/// Format preferences as `<coat>\n<size>\n`.
+pub fn LaserSize.as_str(s: LaserSize) -> str {
+    match s {
+        .Small => "small"
+        .Medium => "medium"
+        .Large => "large"
+    }
+}
+
+pub fn LaserSize.from_str(s: str) -> Option<LaserSize> {
+    if s == "small" {
+        .Some(.Small)
+    } else if s == "medium" {
+        .Some(.Medium)
+    } else if s == "large" {
+        .Some(.Large)
+    } else {
+        .None
+    }
+}
+
+pub fn LaserSize.percent(s: LaserSize) -> i32 {
+    match s {
+        .Small => 70
+        .Medium => 100
+        .Large => 130
+    }
+}
+
+pub fn LaserColor.as_str(c: LaserColor) -> str {
+    match c {
+        .Red => "red"
+        .Green => "green"
+        .Blue => "blue"
+        .Purple => "purple"
+        .Orange => "orange"
+    }
+}
+
+pub fn LaserColor.from_str(s: str) -> Option<LaserColor> {
+    if s == "red" {
+        .Some(.Red)
+    } else if s == "green" {
+        .Some(.Green)
+    } else if s == "blue" {
+        .Some(.Blue)
+    } else if s == "purple" {
+        .Some(.Purple)
+    } else if s == "orange" {
+        .Some(.Orange)
+    } else {
+        .None
+    }
+}
+
+pub fn LaserColor.id(c: LaserColor) -> i32 {
+    match c {
+        .Red => 0
+        .Green => 1
+        .Blue => 2
+        .Purple => 3
+        .Orange => 4
+    }
+}
+
+pub fn LaserColor.rgb(c: LaserColor) -> u32 {
+    match c {
+        .Red => 0xFF0000
+        .Green => 0x00D84A
+        .Blue => 0x2979FF
+        .Purple => 0xB026FF
+        .Orange => 0xFF8A00
+    }
+}
+
+pub fn normalize_opacity(v: i32) -> Option<i32> {
+    if v == 100 || v == 85 || v == 70 || v == 55 || v == 40 {
+        .Some(v)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_bool_flag(s: str) -> Option<bool> {
+    if s == "1" || s == "true" {
+        .Some(true)
+    } else if s == "0" || s == "false" {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+/// Format preferences preserving the legacy first two lines (`<coat>\n<size>\n`),
+/// followed by backward-compatible `key=value` lines.
 pub fn format_preferences(p: Preferences) -> str {
     let coat_name = p.coat.as_str()
     let px = p.size.pixels()
-    "$coat_name\n$px\n"
+    let ls = p.laser_size.as_str()
+    let lc = p.laser_color.as_str()
+    let op = p.opacity
+    let al: i32 = if p.anim_loading { 1 } else { 0 }
+    let at: i32 = if p.anim_typing { 1 } else { 0 }
+    "$coat_name\n$px\nlaser_size=$ls\nlaser_color=$lc\nopacity=$op\nanim_loading=$al\nanim_typing=$at\n"
 }
 
-/// Parse preferences text; invalid or missing fields fall back to defaults.
+/// Parse preferences text; legacy 2-line files, missing keys, unknown keys, or invalid values
+/// fall back to defaults per field.
 pub fn parse_preferences(text: str) -> Preferences {
-    let coat: Coat = .Black
-    let size: CatSize = .Medium
+    let p = Preferences {}
     let lines = text.lines()
     let non_empty: Vec<str> = []
     for line in lines {
@@ -70,21 +226,41 @@ pub fn parse_preferences(text: str) -> Preferences {
         }
     }
     if non_empty.len() >= 1 {
-        if non_empty[0] == "orange" {
-            coat = .Orange
-        } else {
-            coat = .Black
+        if Coat.from_str(non_empty[0]) is .Some(c) {
+            p.coat = c
         }
     }
     if non_empty.len() >= 2 {
         let parsed: Option<i64> = try std.num.parse_i64(non_empty[1])
         if parsed is .Some(v) {
             if CatSize.from_pixels(v.to_i32()) is .Some(sz) {
-                size = sz
+                p.size = sz
             }
         }
     }
-    Preferences { coat, size }
+    for i in 2u64..non_empty.len() {
+        let line = non_empty[i]
+        let eq_pos: Option<u64> = try line.find("=")
+        if eq_pos is .Some(pos) {
+            let key = line[0..pos].trim()
+            let val = line[pos + 1..line.len()].trim()
+            if key == "laser_size" {
+                if LaserSize.from_str(val) is .Some(ls) { p.laser_size = ls }
+            } else if key == "laser_color" {
+                if LaserColor.from_str(val) is .Some(lc) { p.laser_color = lc }
+            } else if key == "opacity" {
+                let ov: Option<i64> = try std.num.parse_i64(val)
+                if ov is .Some(n) {
+                    if normalize_opacity(n.to_i32()) is .Some(ok_op) { p.opacity = ok_op }
+                }
+            } else if key == "anim_loading" {
+                if parse_bool_flag(val) is .Some(b) { p.anim_loading = b }
+            } else if key == "anim_typing" {
+                if parse_bool_flag(val) is .Some(b) { p.anim_typing = b }
+            }
+        }
+    }
+    p
 }
 
 priv fn prefs_dir() -> Option<str> needs { std.sys.Env } {

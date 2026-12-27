@@ -454,6 +454,8 @@ pub struct CatUpdate {
     pub is_sleeping: bool
     pub is_sitting: bool
     pub is_lying: bool
+    pub is_ambient: bool
+    pub keyboard_alpha: f64
 }
 
 /// Full real-time procedural cat controller matching `CatController` on cat-cursor-xi.vercel.app/#play.
@@ -597,6 +599,14 @@ pub struct CatController {
     pub gaze_ey: f64
     pub gaze_w: f64
 
+    // Ambient state animation (Loading / Typing / Hover)
+    pub ambient_kind: AmbientKind
+    pub ambient_rate: f64
+    pub spinner_alpha: f64
+    pub spinner_phase: f64
+    pub keyboard_alpha: f64
+    pub hover_w: f64
+
     // 4-leg foot-locking IK
     pub foot_fl: FootState
     pub foot_fr: FootState
@@ -614,6 +624,10 @@ priv fn sign_f64(v: f64) -> f64 {
 
 priv fn is_rest_clip(c: ClipId) -> bool {
     c is .Sit | .LieDown | .Sleep
+}
+
+priv fn is_ambient_clip(c: ClipId) -> bool {
+    c is .Loading | .Typing
 }
 
 priv fn is_trick_clip(c: ClipId) -> bool {
@@ -761,6 +775,12 @@ pub fn CatController.new(x: f64, y: f64, scale: f64) -> CatController {
         gaze_ex: 0.0
         gaze_ey: 0.0
         gaze_w: 1.0
+        ambient_kind: .None
+        ambient_rate: 1.0
+        spinner_alpha: 0.0
+        spinner_phase: 0.0
+        keyboard_alpha: 0.0
+        hover_w: 0.0
         foot_fl: FootState {}
         foot_fr: FootState {}
         foot_bl: FootState {}
@@ -796,6 +816,11 @@ priv fn switch_clip(mut c: CatController, next: ClipId, blend_dur: f64, start_t:
 
 priv fn start_dash(mut c: CatController) {
     c.dash_active = true
+}
+
+pub fn CatController.set_ambient(mut c: CatController, kind: AmbientKind, rate: f64) {
+    c.ambient_kind = kind
+    c.ambient_rate = clamp_f64(rate, 0.6, 2.25)
 }
 
 pub fn CatController.set_bounds(mut c: CatController, ox: f64, oy: f64, w: f64, h: f64) {
@@ -965,7 +990,7 @@ priv fn queue_paw(mut c: CatController, side: PawSide) {
     if c.clip is .Purr360 {
         switch_clip(mut c, .Idle, 0.12, 0.0)
     }
-    if is_rest_clip(c.clip) || c.clip is .Wake | .Loading | .Roll {
+    if is_rest_clip(c.clip) || c.clip is .Wake | .Loading | .Typing | .Roll {
         switch_clip(mut c, .Idle, 0.13, 0.0)
         c.idle_phase = 0.0
         c.gait = .Idle
@@ -1836,10 +1861,46 @@ pub fn CatController.update(mut c: CatController, dt_in: f64, t_ms: f64) -> CatU
             c.clip_t += dt / dur
             if moved {
                 wake_up(mut c, moved_dist > TUNE_RUN_WAKE_PX || p_speed > 260.0)
+            } else if c.ambient_kind is .Loading | .Typing {
+                if c.clip is .LieDown | .Sleep {
+                    wake_up(mut c, true)
+                } else {
+                    let target_amb: ClipId = if c.ambient_kind is .Loading { .Loading } else { .Typing }
+                    switch_clip(mut c, target_amb, 0.28, 0.0)
+                    c.quiet_s = 0.0
+                }
             } else if c.clip is .LieDown && c.clip_t >= 1.0 {
                 switch_clip(mut c, .Sleep, 0.05, 0.0)
             } else if c.clip is .Sit && c.quiet_s > TUNE_SLEEP_AFTER {
                 switch_clip(mut c, .LieDown, 0.12, c.facts.sit_at)
+            }
+        }
+        .Loading => {
+            c.clip_t += dt / dur
+            c.quiet_s = 0.0
+            if moved {
+                switch_clip(mut c, .Idle, 0.14, 0.0)
+                c.gait = .Idle
+                c.idle_phase = 0.0
+            } else if c.ambient_kind is .Typing {
+                switch_clip(mut c, .Typing, 0.24, 0.0)
+            } else if !(c.ambient_kind is .Loading) {
+                switch_clip(mut c, .Sit, 0.34, 0.0)
+                c.quiet_s = 0.0
+            }
+        }
+        .Typing => {
+            c.clip_t += dt / dur * c.ambient_rate
+            c.quiet_s = 0.0
+            if moved {
+                switch_clip(mut c, .Idle, 0.14, 0.0)
+                c.gait = .Idle
+                c.idle_phase = 0.0
+            } else if c.ambient_kind is .Loading {
+                switch_clip(mut c, .Loading, 0.24, 0.0)
+            } else if !(c.ambient_kind is .Typing) {
+                switch_clip(mut c, .Sit, 0.34, 0.0)
+                c.quiet_s = 0.0
             }
         }
         .Roll => {
@@ -1945,7 +2006,7 @@ pub fn CatController.update(mut c: CatController, dt_in: f64, t_ms: f64) -> CatU
         c.desired_yaw = c.yaw
     }
 
-    if !(c.clip is .SpinFall) && !is_rest_clip(c.clip) && !(c.clip is .Wake && c.clip_full_wake) {
+    if !(c.clip is .SpinFall) && !is_rest_clip(c.clip) && !is_ambient_clip(c.clip) && !(c.clip is .Wake && c.clip_full_wake) {
         let steps_f = std.f64.max(1.0, std.f64.ceil(dt / 0.006))
         let steps = steps_f.to_i32()
         let sub_dt = dt / steps_f
@@ -2053,7 +2114,11 @@ pub fn CatController.update(mut c: CatController, dt_in: f64, t_ms: f64) -> CatU
     }
     c.air_lift += (target_air - c.air_lift) * (1.0 - std.f64.exp(-dt / 0.03))
 
-    if idle_calm && !c.face_active && c.quiet_s > TUNE_SIT_AFTER {
+    if idle_calm && !c.face_active && (c.ambient_kind is .Loading | .Typing) {
+        let target_amb: ClipId = if c.ambient_kind is .Loading { .Loading } else { .Typing }
+        switch_clip(mut c, target_amb, 0.28, 0.0)
+        c.quiet_s = 0.0
+    } else if idle_calm && !c.face_active && c.quiet_s > TUNE_SIT_AFTER {
         switch_clip(mut c, .Sit, 0.34, 0.0)
     }
 
@@ -2221,6 +2286,44 @@ pub fn CatController.update(mut c: CatController, dt_in: f64, t_ms: f64) -> CatU
         pose.eyes.phase = c.dizzy_phase
     }
 
+    // Smoothly fade ambient props (forehead loading spinner, mini keyboard) and curious Hover lean.
+    let spin_target: f64 = if c.clip is .Loading { 1.0 } else { 0.0 }
+    if spin_target > c.spinner_alpha {
+        c.spinner_alpha = std.f64.min(1.0, c.spinner_alpha + dt / 0.2)
+    } else {
+        c.spinner_alpha = std.f64.max(0.0, c.spinner_alpha - dt / 0.2)
+    }
+    if c.spinner_alpha > 0.0 {
+        c.spinner_phase = frac(c.spinner_phase + dt * c.facts.spin_rate)
+    }
+    pose.spinner.alpha = c.spinner_alpha
+    pose.spinner.phase = c.spinner_phase
+
+    let keys_target: f64 = if c.clip is .Typing { 1.0 } else { 0.0 }
+    if keys_target > c.keyboard_alpha {
+        c.keyboard_alpha = std.f64.min(1.0, c.keyboard_alpha + dt / 0.2)
+    } else {
+        c.keyboard_alpha = std.f64.max(0.0, c.keyboard_alpha - dt / 0.2)
+    }
+
+    let hover_allowed = (c.ambient_kind is .Hover)
+        && ((c.clip is .Idle && c.gait is .Idle) || c.clip is .Sit)
+        && !c.paw_active && !c.grab_active && !c.dash_active && !c.meow_active
+    let hover_target: f64 = if hover_allowed { 1.0 } else { 0.0 }
+    c.hover_w += (hover_target - c.hover_w) * (1.0 - std.f64.exp(-dt / 0.14))
+    if c.hover_w > 0.005 {
+        let hw = c.hover_w
+        pose.head.z += 4.2 * hw
+        pose.head.y += 1.2 * hw
+        pose.head.pitch -= 7.0 * DEG * hw
+        pose.head.roll += 6.0 * DEG * hw
+        pose.ear_l.pitch -= 10.0 * DEG * hw
+        pose.ear_r.pitch -= 10.0 * DEG * hw
+        pose.ear_l.splay -= 6.0 * DEG * hw
+        pose.ear_r.splay -= 6.0 * DEG * hw
+        pose.eyes.open = clamp_f64(pose.eyes.open + 0.12 * hw, 0.0, 1.25)
+    }
+
     // Secondary motion, gaze tracking, hop lift, and foot-locking IK.
     apply_secondary_motion(mut c, mut pose, dt, nvx, nvz, wx, wz)
     c.hop_wake = std.f64.max(0.0, c.hop_wake - dt / 0.3)
@@ -2250,5 +2353,7 @@ pub fn CatController.update(mut c: CatController, dt_in: f64, t_ms: f64) -> CatU
         is_sleeping: c.clip is .Sleep && !c.blend_active && !c.meow_active && !c.paw_active
         is_sitting: c.clip is .Sit && !c.blend_active && !c.meow_active && !c.paw_active
         is_lying: c.clip is .LieDown && !c.blend_active
+        is_ambient: is_ambient_clip(c.clip) && !c.blend_active && !c.meow_active && !c.paw_active
+        keyboard_alpha: c.keyboard_alpha
     }
 }
