@@ -97,6 +97,20 @@ pub fn YarnBall.set_bounds(mut yb: YarnBall, left: f64, width: f64, top: f64, bo
     yb.z1 = std.f64.max(yb.z0, (bottom - yb.r * 0.6) / SIN_ELEV)
 }
 
+/// Update bounds and radius across a monitor change without resetting absolute screen position or tail.
+pub fn YarnBall.rebase_monitor(mut yb: YarnBall, left: f64, width: f64, top: f64, bottom: f64, scale: f64) {
+    let old_r = yb.r
+    yb.set_bounds(left, width, top, bottom, scale)
+    let dr = yb.r - old_r
+    if dr != 0.0 && yb.active {
+        yb.z += dr * COS_ELEV / SIN_ELEV
+    }
+}
+
+pub fn YarnBall.is_still(yb: YarnBall) -> bool {
+    std.f64.hypot(yb.vx, yb.vz) < 8.0 && yb.y <= 0.0 && std.f64.abs(yb.vy) < 1.0
+}
+
 pub fn YarnBall.begin_drag(mut yb: YarnBall, x: f64, y: f64, scale: f64, left: f64, width: f64, top: f64, bottom: f64) {
     yb.set_bounds(left, width, top, bottom, scale)
     yb.active = true
@@ -132,7 +146,7 @@ pub fn YarnBall.release(mut yb: YarnBall, now_s: f64) {
 priv fn rotate_yarn_matrix(mut yb: YarnBall, dx: f64, dz: f64) {
     let dist = std.f64.hypot(dx, dz)
     if dist < 1e-4 { return }
-    let ang = dist / std.f64.max(1.0, yb.r)
+    let ang = std.f64.min(0.8, dist / std.f64.max(1.0, yb.r))
     let ax = dz / dist
     let az = -dx / dist
     let co = std.f64.cos(ang)

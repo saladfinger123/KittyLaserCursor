@@ -132,9 +132,11 @@ constexpr int64_t kPointerPoll100ns = 40000;
 struct LaserCtx {
     HANDLE active = nullptr;
     HANDLE guard = nullptr;
-    HCURSOR dot = nullptr;
-    HCURSOR blank = nullptr;
+    HCURSOR dot_normal = nullptr;
+    HCURSOR dot_hand = nullptr;
+    HCURSOR dot_busy = nullptr;
     int32_t mode = 0;
+    bool initial_restored = false;
     int32_t cur_n = 0;
     int32_t cur_size_pct = 100;
     uint32_t cur_rgb = 0xFF0000u;
@@ -156,6 +158,12 @@ struct WindowCtx {
     HCURSOR hc_appstarting = nullptr;
     HCURSOR hc_hand = nullptr;
     HCURSOR hc_ibeam = nullptr;
+    HCURSOR hc_cross = nullptr;
+    HCURSOR hc_sizenwse = nullptr;
+    HCURSOR hc_sizenesw = nullptr;
+    HCURSOR hc_sizewe = nullptr;
+    HCURSOR hc_sizens = nullptr;
+    HCURSOR hc_sizeall = nullptr;
     uint32_t last_mouse_tick = 0;
     WinEvent queue[kEventQueueCap]{};
     uint32_t q_head = 0;
@@ -532,7 +540,8 @@ int cursor_metric_for_dpi(double dpi_scale) {
     return n;
 }
 
-HCURSOR make_laser_cursor(bool hidden, int n, int32_t size_pct, uint32_t rgb) {
+// variant: 0 = OCR_NORMAL dot, 1 = OCR_HAND dot + ring (r=9.5, w=1.5), 2 = OCR_APPSTARTING dot + 270deg arc (r=9.5, w=2.0, top-right gap)
+HCURSOR make_laser_cursor(int32_t variant, int n, int32_t size_pct, uint32_t rgb) {
     if (n <= 0) n = 32;
     if (size_pct < 50) size_pct = 50;
     if (size_pct > 135) size_pct = 135;
@@ -557,7 +566,7 @@ HCURSOR make_laser_cursor(bool hidden, int n, int32_t size_pct, uint32_t rgb) {
 
     HDC dc = CreateCompatibleDC(nullptr);
     HGDIOBJ old = SelectObject(dc, mask);
-    PatBlt(dc, 0, 0, n, n, hidden ? WHITENESS : BLACKNESS);
+    PatBlt(dc, 0, 0, n, n, BLACKNESS);
     SelectObject(dc, old);
     DeleteDC(dc);
 
@@ -566,32 +575,56 @@ HCURSOR make_laser_cursor(bool hidden, int n, int32_t size_pct, uint32_t rgb) {
     double base_r = static_cast<double>((rgb >> 16) & 0xFFu);
     double base_g = static_cast<double>((rgb >> 8) & 0xFFu);
     double base_b = static_cast<double>(rgb & 0xFFu);
+    double px_unit = 32.0 / static_cast<double>(n) / scale;
+
     for (int y = 0; y < n; y++) {
         for (int x = 0; x < n; x++) {
-            if (hidden) {
-                px[y * n + x] = 0;
-                continue;
-            }
-            double r = std::hypot(static_cast<double>(x) - half, static_cast<double>(y) - half)
-                * 32.0 / static_cast<double>(n) / scale;
-            int a = 0;
+            double dx = static_cast<double>(x) - half;
+            double dy = static_cast<double>(y) - half;
+            double r = std::hypot(dx, dy) * px_unit;
+            double a_f = 0.0;
             if (r <= 5.0) {
-                a = 255;
-            } else {
-                double v = (12.0 - r) * 17.0;
-                a = v > 0.0 ? static_cast<int>(v) : 0;
-                if (a > 255) a = 255;
-            }
-            if (a <= 0) {
-                px[y * n + x] = 0;
-                continue;
+                a_f = 1.0;
+            } else if (r < 12.0) {
+                a_f = (12.0 - r) * 17.0 / 255.0;
+                if (a_f > 1.0) a_f = 1.0;
+                if (a_f < 0.0) a_f = 0.0;
             }
             double core = 1.0 - smooth_ramp(0.85, 1.45, r);
             double ring = smooth_ramp(3.2, 3.75, r) * (1.0 - smooth_ramp(4.65, 5.2, r));
             double wt = core > ring ? core : ring;
-            uint32_t cr = static_cast<uint32_t>(std::lround(base_r + (255.0 - base_r) * wt));
-            uint32_t cg = static_cast<uint32_t>(std::lround(base_g + (255.0 - base_g) * wt));
-            uint32_t cb = static_cast<uint32_t>(std::lround(base_b + (255.0 - base_b) * wt));
+
+            // Semantic outer ring / 270deg arc for Hand and AppStarting.
+            double accent_a = 0.0;
+            double accent_wt = 0.0;
+            if (variant == 1 || variant == 2) {
+                double half_w = (variant == 1) ? 0.75 : 1.0;
+                double d_ring = std::fabs(r - 9.5);
+                double band = 1.0 - smooth_ramp(half_w - 0.35, half_w + 0.45, d_ring);
+                if (variant == 2 && band > 0.0) {
+                    // Gap in top-right quadrant: dx > 0 and dy < 0 (angle in [-pi/2, 0]).
+                    double ang = std::atan2(dy, dx);
+                    bool in_gap = (ang > -kPi * 0.5 && ang < 0.0);
+                    if (in_gap) band = 0.0;
+                }
+                if (band > 0.0) {
+                    accent_a = band * 0.92;
+                    // Subtle inner highlight along ring center for crisp visibility on dark & light backgrounds.
+                    accent_wt = (1.0 - smooth_ramp(0.0, half_w * 0.75, d_ring)) * 0.45;
+                }
+            }
+
+            double final_a = a_f + accent_a * (1.0 - a_f);
+            int a = static_cast<int>(std::lround(final_a * 255.0));
+            if (a <= 0) {
+                px[y * n + x] = 0;
+                continue;
+            }
+            if (a > 255) a = 255;
+            double w_blend = (accent_a > a_f) ? accent_wt : wt;
+            uint32_t cr = static_cast<uint32_t>(std::lround(base_r + (255.0 - base_r) * w_blend));
+            uint32_t cg = static_cast<uint32_t>(std::lround(base_g + (255.0 - base_g) * w_blend));
+            uint32_t cb = static_cast<uint32_t>(std::lround(base_b + (255.0 - base_b) * w_blend));
             px[y * n + x] = (static_cast<uint32_t>(a) << 24) | (cr << 16) | (cg << 8) | cb;
         }
     }
@@ -606,6 +639,13 @@ HCURSOR make_laser_cursor(bool hidden, int n, int32_t size_pct, uint32_t rgb) {
     DeleteObject(color);
     DeleteObject(mask);
     return c;
+}
+
+void destroy_laser_masters(LaserCtx* ctx) {
+    if (!ctx) return;
+    if (ctx->dot_normal) { DestroyCursor(ctx->dot_normal); ctx->dot_normal = nullptr; }
+    if (ctx->dot_hand) { DestroyCursor(ctx->dot_hand); ctx->dot_hand = nullptr; }
+    if (ctx->dot_busy) { DestroyCursor(ctx->dot_busy); ctx->dot_busy = nullptr; }
 }
 
 void handle_raw_input(WindowCtx* ctx, HRAWINPUT hraw) {
@@ -737,11 +777,11 @@ uint64_t win_laser_init(void) {
     ctx->cur_n = n;
     ctx->cur_size_pct = 100;
     ctx->cur_rgb = 0xFF0000u;
-    ctx->dot = make_laser_cursor(false, n, ctx->cur_size_pct, ctx->cur_rgb);
-    ctx->blank = make_laser_cursor(true, n, 100, 0);
-    if (!ctx->dot || !ctx->blank) {
-        if (ctx->dot) DestroyCursor(ctx->dot);
-        if (ctx->blank) DestroyCursor(ctx->blank);
+    ctx->dot_normal = make_laser_cursor(0, n, ctx->cur_size_pct, ctx->cur_rgb);
+    ctx->dot_hand = make_laser_cursor(1, n, ctx->cur_size_pct, ctx->cur_rgb);
+    ctx->dot_busy = make_laser_cursor(2, n, ctx->cur_size_pct, ctx->cur_rgb);
+    if (!ctx->dot_normal || !ctx->dot_hand || !ctx->dot_busy) {
+        destroy_laser_masters(ctx);
         delete ctx;
         return 0;
     }
@@ -755,8 +795,7 @@ uint64_t win_laser_init(void) {
     if (!ctx->active || !parent) {
         if (parent) CloseHandle(parent);
         if (ctx->active) CloseHandle(ctx->active);
-        DestroyCursor(ctx->dot);
-        DestroyCursor(ctx->blank);
+        destroy_laser_masters(ctx);
         delete ctx;
         return 0;
     }
@@ -767,8 +806,7 @@ uint64_t win_laser_init(void) {
     if (len == 0 || len >= MAX_PATH) {
         CloseHandle(parent);
         CloseHandle(ctx->active);
-        DestroyCursor(ctx->dot);
-        DestroyCursor(ctx->blank);
+        destroy_laser_masters(ctx);
         delete ctx;
         return 0;
     }
@@ -789,8 +827,7 @@ uint64_t win_laser_init(void) {
     CloseHandle(parent);
     if (!ok) {
         CloseHandle(ctx->active);
-        DestroyCursor(ctx->dot);
-        DestroyCursor(ctx->blank);
+        destroy_laser_masters(ctx);
         delete ctx;
         return 0;
     }
@@ -811,27 +848,23 @@ int32_t win_laser_configure(uint64_t laser_handle, int32_t size_pct, uint32_t rg
     if (ctx->cur_n == n && ctx->cur_size_pct == size_pct && ctx->cur_rgb == rgb) {
         return 1;
     }
-    HCURSOR next_dot = make_laser_cursor(false, n, size_pct, rgb);
-    if (!next_dot) return 0;
-    HCURSOR next_blank = nullptr;
-    bool rebuild_blank = (n != ctx->cur_n);
-    if (rebuild_blank) {
-        next_blank = make_laser_cursor(true, n, 100, 0);
-        if (!next_blank) {
-            DestroyCursor(next_dot);
-            return 0;
-        }
+    HCURSOR next_normal = make_laser_cursor(0, n, size_pct, rgb);
+    HCURSOR next_hand = make_laser_cursor(1, n, size_pct, rgb);
+    HCURSOR next_busy = make_laser_cursor(2, n, size_pct, rgb);
+    if (!next_normal || !next_hand || !next_busy) {
+        if (next_normal) DestroyCursor(next_normal);
+        if (next_hand) DestroyCursor(next_hand);
+        if (next_busy) DestroyCursor(next_busy);
+        return 0;
     }
-    DestroyCursor(ctx->dot);
-    ctx->dot = next_dot;
-    if (rebuild_blank) {
-        DestroyCursor(ctx->blank);
-        ctx->blank = next_blank;
-    }
+    destroy_laser_masters(ctx);
+    ctx->dot_normal = next_normal;
+    ctx->dot_hand = next_hand;
+    ctx->dot_busy = next_busy;
     ctx->cur_n = n;
     ctx->cur_size_pct = size_pct;
     ctx->cur_rgb = rgb;
-    if (ctx->mode == 1 || (ctx->mode == 2 && rebuild_blank)) {
+    if (ctx->mode == 1) {
         ctx->mode = -1;
     }
     return 1;
@@ -840,8 +873,9 @@ int32_t win_laser_configure(uint64_t laser_handle, int32_t size_pct, uint32_t rg
 int32_t win_laser_set(uint64_t laser_handle, int32_t target) {
     auto* ctx = reinterpret_cast<LaserCtx*>(static_cast<uintptr_t>(laser_handle));
     if (!ctx) return 0;
-    if (ctx->mode == target) return 1;
-    if (target == 0) {
+    int32_t norm_target = (target == 0) ? 0 : 1;
+    if (ctx->mode == norm_target) return 1;
+    if (norm_target == 0) {
         if (win_restore_cursor_scheme()) {
             ResetEvent(ctx->active);
             ctx->mode = 0;
@@ -849,26 +883,31 @@ int32_t win_laser_set(uint64_t laser_handle, int32_t target) {
         }
         return 0;
     }
+    // Restore once before first activation so any leftover cursors from an older version return to native.
+    if (!ctx->initial_restored) {
+        win_restore_cursor_scheme();
+        ctx->initial_restored = true;
+    }
     SetEvent(ctx->active);
-    static const DWORD cursor_ids[] = {
-        32512, 32513, 32514, 32515, 32516,
-        32642, 32643, 32644, 32645, 32646,
-        32648, 32649, 32650, 32651
+    struct CursorSlot { DWORD id; HCURSOR src; };
+    CursorSlot slots[3] = {
+        { 32512u, ctx->dot_normal }, // OCR_NORMAL
+        { 32649u, ctx->dot_hand },   // OCR_HAND
+        { 32650u, ctx->dot_busy }    // OCR_APPSTARTING
     };
-    HCURSOR src = (target == 2) ? ctx->blank : ctx->dot;
-    for (DWORD id : cursor_ids) {
-        HCURSOR copy = CopyCursor(src);
+    for (const auto& slot : slots) {
+        HCURSOR copy = CopyCursor(slot.src);
         if (!copy) {
             ctx->mode = -1;
             return 0;
         }
-        if (!SetSystemCursor(copy, id)) {
+        if (!SetSystemCursor(copy, slot.id)) {
             DestroyCursor(copy);
             ctx->mode = -1;
             return 0;
         }
     }
-    ctx->mode = target;
+    ctx->mode = 1;
     return 1;
 }
 
@@ -882,8 +921,7 @@ void win_laser_destroy(uint64_t laser_handle) {
     auto* ctx = reinterpret_cast<LaserCtx*>(static_cast<uintptr_t>(laser_handle));
     if (!ctx) return;
     win_laser_set(laser_handle, 0);
-    if (ctx->dot) DestroyCursor(ctx->dot);
-    if (ctx->blank) DestroyCursor(ctx->blank);
+    destroy_laser_masters(ctx);
     if (ctx->guard) CloseHandle(ctx->guard);
     if (ctx->active) CloseHandle(ctx->active);
     delete ctx;
@@ -930,6 +968,12 @@ uint64_t win_windows_init(int32_t benchmark) {
     ctx->hc_appstarting = LoadCursorW(nullptr, IDC_APPSTARTING);
     ctx->hc_hand = LoadCursorW(nullptr, IDC_HAND);
     ctx->hc_ibeam = LoadCursorW(nullptr, IDC_IBEAM);
+    ctx->hc_cross = LoadCursorW(nullptr, IDC_CROSS);
+    ctx->hc_sizenwse = LoadCursorW(nullptr, IDC_SIZENWSE);
+    ctx->hc_sizenesw = LoadCursorW(nullptr, IDC_SIZENESW);
+    ctx->hc_sizewe = LoadCursorW(nullptr, IDC_SIZEWE);
+    ctx->hc_sizens = LoadCursorW(nullptr, IDC_SIZENS);
+    ctx->hc_sizeall = LoadCursorW(nullptr, IDC_SIZEALL);
     ctx->last_mouse_tick = GetTickCount();
 
     if (!benchmark) {
@@ -1067,6 +1111,12 @@ int32_t win_sample_activity(uint64_t ctx_handle, WinActivity* out) {
         else if (ci.hCursor == ctx->hc_appstarting) out->cursor_kind = 2;
         else if (ci.hCursor == ctx->hc_hand) out->cursor_kind = 3;
         else if (ci.hCursor == ctx->hc_ibeam) out->cursor_kind = 4;
+        else if (ci.hCursor == ctx->hc_sizenwse
+            || ci.hCursor == ctx->hc_sizenesw
+            || ci.hCursor == ctx->hc_sizewe
+            || ci.hCursor == ctx->hc_sizens
+            || ci.hCursor == ctx->hc_sizeall) out->cursor_kind = 5;
+        else if (ci.hCursor == ctx->hc_cross) out->cursor_kind = 6;
     }
 
     LASTINPUTINFO lii{};
@@ -1119,7 +1169,7 @@ int32_t win_show_context_menu(
     wchar_t ver_w[32];
     utf8_to_wide(ver_ptr, ver_len, ver_w, 32);
     wchar_t update_label[96];
-    swprintf(update_label, 96, L"\x68C0\x67E5\x66F4\x65B0 (v%ls)...", ver_w[0] ? ver_w : L"2.1.0");
+    swprintf(update_label, 96, L"\x68C0\x67E5\x66F4\x65B0 (v%ls)...", ver_w[0] ? ver_w : L"2.2.0");
 
     // 猫咪花色 ▸
     HMENU coat_menu = CreatePopupMenu();
@@ -1280,7 +1330,7 @@ bool winhttp_fetch_bytes(const std::wstring& url, size_t max_bytes, std::string&
     if (uc.nScheme != INTERNET_SCHEME_HTTPS) return false;
 
     HINTERNET hSession = WinHttpOpen(
-        L"KittyLaserCursor/2.1.0",
+        L"KittyLaserCursor/2.2.0",
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
         WINHTTP_NO_PROXY_NAME,
         WINHTTP_NO_PROXY_BYPASS,
@@ -1424,7 +1474,7 @@ bool winhttp_download_installer(
     DeleteFileW(part_path.c_str());
 
     HINTERNET hSession = WinHttpOpen(
-        L"KittyLaserCursor/2.1.0",
+        L"KittyLaserCursor/2.2.0",
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
         WINHTTP_NO_PROXY_NAME,
         WINHTTP_NO_PROXY_BYPASS,

@@ -585,11 +585,11 @@ test "controller handles loading, typing, hover, and zero steady-state heap allo
     let dt: f64 = 1.0 / 60.0
     let t: f64 = 0.0
 
-    // Enter Loading and verify clock advances + spinner fades in smoothly.
+    // Enter Loading and verify clock advances + spinner fades in smoothly after parking.
     ctrl.set_ambient(.Loading, 1.0)
     let u = ctrl.update(dt, t * 1000.0)
     let t0_clip = ctrl.clip_t
-    for _ in 0i32..20 {
+    for _ in 0i32..60 {
         t += dt
         u = ctrl.update(dt, t * 1000.0)
     }
@@ -683,4 +683,235 @@ test "all 6 coats patch fields are NaN-free, bounded, and zero-alloc after warmu
             assert sy > 4.0 && sy < cw.h.to_f64() - 4.0
         }
     }
+}
+
+test "v2.2 drag chase: no teleport when lagging 600px, smooth release, and fast flick run" {
+    let sc: f64 = 0.78
+    let ctrl = CatController.new(300.0, 500.0, sc)
+    ctrl.set_bounds(0.0, 0.0, 1920.0, 1080.0)
+    let yb = YarnBall.new()
+    let dt: f64 = 1.0 / 60.0
+    let t: f64 = 0.0
+
+    // Let pointer jump 600px ahead, then immediately begin drag while cat lags 600px behind.
+    let px: f64 = 900.0
+    let py: f64 = 500.0
+    ctrl.pointer_move(px, py, t * 1000.0)
+    let off = 0.72 * 17.0 * sc + 2.0
+    yb.begin_drag(px + off, py + off, sc, 0.0, 1920.0, 0.0, 1080.0)
+    let _ = ctrl.grab(yb.r * 1.45 / sc, off, off + yb.r * COS_ELEV)
+
+    let x0 = ctrl.origin_x + ctrl.root_x * sc
+    let y0 = ctrl.origin_y + ctrl.root_z * sc * SIN_ELEV
+    t += dt
+    let u1 = ctrl.update(dt, t * 1000.0)
+    let first_step = std.f64.hypot(u1.x - x0, u1.y - y0)
+    assert first_step <= 2.0
+
+    // Fast 3000 px/s drag: cat chases without exceeding 25 px/frame and enters Run; ball tracks anchor <= 1 px.
+    let max_step: f64 = 0.0
+    let saw_run = false
+    let prev_x = u1.x
+    let prev_y = u1.y
+    for _ in 0i32..25 {
+        t += dt
+        px = std.f64.min(1800.0, px + 3000.0 * dt)
+        ctrl.pointer_move(px, py, t * 1000.0)
+        let u = ctrl.update(dt, t * 1000.0)
+        yb.carry(u.hotspot_x + off, (u.hotspot_y + off + yb.r * COS_ELEV) / SIN_ELEV, dt)
+        let ball_err = std.f64.hypot(yb.x - (u.hotspot_x + off), yb.z * SIN_ELEV - (u.hotspot_y + off + yb.r * COS_ELEV))
+        assert ball_err <= 1.0
+        let st = std.f64.hypot(u.x - prev_x, u.y - prev_y)
+        if st > max_step { max_step = st }
+        prev_x = u.x
+        prev_y = u.y
+        if ctrl.gait is .Run { saw_run = true }
+    }
+    assert max_step <= 25.0
+    assert saw_run
+
+    // Hold still until cat finishes the 1500px sprint, catches up and grips ball, then release:
+    // verify front paws do not jump on release.
+    for _ in 0i32..150 {
+        t += dt
+        let u = ctrl.update(dt, t * 1000.0)
+        yb.carry(u.hotspot_x + off, (u.hotspot_y + off + yb.r * COS_ELEV) / SIN_ELEV, dt)
+    }
+    assert ctrl.grip_latched
+    let before_rel = ctrl.update(dt, (t + dt) * 1000.0)
+    ctrl.drop()
+    yb.release(t + dt)
+    t += dt
+    let max_paw_jump: f64 = 0.0
+    let prev_fl = before_rel.pose.leg_fl
+    let prev_fr = before_rel.pose.leg_fr
+    for _ in 0i32..15 {
+        t += dt
+        let u = ctrl.update(dt, t * 1000.0)
+        let dl = std.f64.hypot(u.pose.leg_fl.x - prev_fl.x, u.pose.leg_fl.z - prev_fl.z)
+        let dr = std.f64.hypot(u.pose.leg_fr.x - prev_fr.x, u.pose.leg_fr.z - prev_fr.z)
+        max_paw_jump = std.f64.max(max_paw_jump, std.f64.max(dl, dr))
+        prev_fl = u.pose.leg_fl
+        prev_fr = u.pose.leg_fr
+    }
+    assert max_paw_jump < 8.0
+}
+
+test "v2.2 cross-monitor rebase with DPI change preserves screen pos and active yarn" {
+    let ctrl = CatController.new(1880.0, 500.0, 0.78)
+    ctrl.set_bounds(0.0, 0.0, 1920.0, 1080.0)
+    let yb = YarnBall.new()
+    yb.begin_drag(1895.0, 515.0, 0.78, 0.0, 1920.0, 0.0, 1080.0)
+    let _ = ctrl.grab(yb.r * 1.45 / 0.78, 15.0, 15.0 + yb.r * COS_ELEV)
+    let before = ctrl.update(1.0 / 60.0, 16.0)
+    let old_tail_len = yb.tail.len()
+
+    // Cross into second monitor at x=1920 with 150% DPI (scale = 1.17).
+    ctrl.rebase_monitor(1940.0, 500.0, 1.17, 1920.0, 0.0, 2560.0, 1440.0)
+    yb.rebase_monitor(1920.0, 2560.0, 0.0, 1440.0, 1.17)
+    let new_abs_x = ctrl.origin_x + ctrl.root_x * ctrl.scale
+    let new_abs_y = ctrl.origin_y + ctrl.root_z * ctrl.scale * SIN_ELEV
+    assert std.f64.hypot(new_abs_x - before.x, new_abs_y - before.y) <= 1.0
+    assert yb.active && yb.held && yb.tail.len() == old_tail_len
+}
+
+test "v2.2 idle parking: deadzone power-save, jitter resilience, fast click, top perch, zero allocs" {
+    let dt: f64 = 1.0 / 60.0
+
+    // Case A: Parked deadzone at 115 units enters power-saving Sit within 2.5s and root stays still on micro-moves.
+    let c1 = CatController.new(900.0, 500.0, 0.78)
+    c1.set_bounds(0.0, 0.0, 1920.0, 1080.0)
+    let t: f64 = 0.0
+    for _ in 0i32..90 {
+        t += dt
+        let _ = c1.update(dt, t * 1000.0)
+    }
+    assert c1.parked
+    // Place pointer at 115 world units from cat root (inside deadzone [55.8, 124.0]).
+    let rx0 = c1.root_x
+    let rz0 = c1.root_z
+    let p_wx = c1.root_x - 115.0 * std.f64.sin(c1.park_yaw)
+    let p_wz = c1.root_z - 115.0 * std.f64.cos(c1.park_yaw)
+    // Put pointer in front along +yaw at 115 units
+    let px_dead = (c1.root_x + 115.0 * std.f64.sin(c1.park_yaw)) * c1.scale
+    let py_dead = (c1.root_z + 115.0 * std.f64.cos(c1.park_yaw)) * c1.scale * SIN_ELEV
+    let _ = p_wx
+    let _ = p_wz
+    // Gently shift pointer within deadzone and verify root doesn't wander and Sit/power-save arrives within 2.5s.
+    c1.ptr_x = px_dead
+    c1.ptr_y = py_dead
+    c1.quiet_ref_x = px_dead
+    c1.quiet_ref_y = py_dead
+    let entered_low_fps = false
+    for _ in 0i32..150 {
+        t += dt
+        let u = c1.update(dt, t * 1000.0)
+        if u.is_sitting || u.is_lying || u.is_sleeping {
+            entered_low_fps = true
+        }
+    }
+    assert entered_low_fps
+    assert std.f64.hypot(c1.root_x - rx0, c1.root_z - rz0) == 0.0
+
+    // Case B: Small 3px jitter every 0.3s during Parking still completes Parking within 1.8s.
+    let c2 = CatController.new(900.0, 500.0, 0.78)
+    c2.set_bounds(0.0, 0.0, 1920.0, 1080.0)
+    let t2: f64 = 0.0
+    // Wait 0.65s to enter Parking
+    for _ in 0i32..40 {
+        t2 += dt
+        let _ = c2.update(dt, t2 * 1000.0)
+    }
+    assert c2.parking || c2.parked
+    let jx: f64 = 900.0
+    for f in 0i32..110 {
+        t2 += dt
+        if f > 0 && (f % 18) == 0 {
+            jx = if jx == 900.0 { 903.0 } else { 900.0 }
+            c2.pointer_move(jx, 500.0, t2 * 1000.0)
+        }
+        let _ = c2.update(dt, t2 * 1000.0)
+    }
+    assert c2.parked
+
+    // Case C: Clicking from Parked hits within 13 frames with remaining distance <= 26 units.
+    let c3 = CatController.new(900.0, 500.0, 0.78)
+    c3.set_bounds(0.0, 0.0, 1920.0, 1080.0)
+    let t3: f64 = 0.0
+    for _ in 0i32..100 {
+        t3 += dt
+        let _ = c3.update(dt, t3 * 1000.0)
+    }
+    assert c3.parked
+    c3.press(.Left, 900.0, 500.0, t3 * 1000.0)
+    let hit_frame: i32 = -1
+    let rem_at_hit: f64 = 999.0
+    for f in 1i32..=13 {
+        t3 += dt
+        let _ = c3.update(dt, t3 * 1000.0)
+        if c3.paw_hit && hit_frame < 0 {
+            hit_frame = f
+            let wx = c3.ptr_x / c3.scale
+            let wz = c3.ptr_y / (c3.scale * SIN_ELEV)
+            rem_at_hit = std.f64.hypot(wx - c3.root_x, wz - c3.root_z) - c3.facts.reach
+        }
+    }
+    assert hit_frame > 0 && hit_frame <= 13
+    assert rem_at_hit <= 26.0
+
+    // Case D: Top-edge parking (< 112 * scale) uses +-2.0 rad lower perch and silhouette does not cover cursor.
+    let sc: f64 = 0.78
+    let c4 = CatController.new(900.0, 40.0, sc)
+    c4.set_bounds(0.0, 0.0, 1920.0, 1080.0)
+    let t4: f64 = 0.0
+    let u4 = c4.update(dt, 0.0)
+    for _ in 0i32..130 {
+        t4 += dt
+        u4 = c4.update(dt, t4 * 1000.0)
+    }
+    assert c4.parked
+    assert std.f64.abs(c4.park_yaw) > 1.9
+    let rg = RigRenderer.new()
+    let sk4 = solve_skeleton(u4.pose)
+    build_ellipsoids(mut rg, mut sk4, u4.pose, false)
+    project_supports(mut rg, 2)
+    build_sdf_fields(mut rg, sc, 2, sk4, u4.pose)
+    let cur_rx = (900.0 - u4.x) / sc
+    let cur_ry = (40.0 - u4.y) / sc
+    // Cursor point must lie outside the cat's fur silhouette (sum_sdf > 0 or outside grid).
+    let gx_f = (cur_rx - rg.gx) / rg.gs
+    let gy_f = (cur_ry - rg.gy) / rg.gs
+    let inside_grid = gx_f >= 0.0 && gy_f >= 0.0 && gx_f < rg.gw.to_f64() && gy_f < rg.gh.to_f64()
+    if inside_grid {
+        let cell_d = rg.sum_sdf[gy_f.to_u64() * rg.gw + gx_f.to_u64()]
+        assert cell_d > 0.0
+    }
+
+    // Case E: Drag -> Parking -> Sit full cycle performs 0 Blood heap allocations after warmup.
+    let c5 = CatController.new(800.0, 500.0, 0.78)
+    c5.set_bounds(0.0, 0.0, 1920.0, 1080.0)
+    let y5 = YarnBall.new()
+    y5.begin_drag(815.0, 515.0, 0.78, 0.0, 1920.0, 0.0, 1080.0)
+    let _ = c5.grab(y5.r * 1.45 / 0.78, 15.0, 15.0 + y5.r * COS_ELEV)
+    let t5: f64 = 0.0
+    for _ in 0i32..20 {
+        t5 += dt
+        let _ = c5.update(dt, t5 * 1000.0)
+        y5.step(dt)
+    }
+    let h0 = std.perf.heap_allocs()
+    for f in 0i32..140 {
+        t5 += dt
+        if f == 20 {
+            c5.drop()
+            y5.release(t5)
+        }
+        let u = c5.update(dt, t5 * 1000.0)
+        if y5.held {
+            y5.carry(u.hotspot_x + 15.0, (u.hotspot_y + 15.0 + y5.r * COS_ELEV) / SIN_ELEV, dt)
+        }
+        y5.update_tuck(u.has_grip, u.x, u.y, u.scale)
+        y5.step(dt)
+    }
+    assert std.perf.heap_allocs() - h0 == 0
 }

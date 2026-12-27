@@ -6,8 +6,9 @@ const ELEV_POW: f64 = 0.543_861_736_142_255_8
 // CatController tuning constants (adapted from cat-cursor-xi.vercel.app/#play
 // with finite-acceleration lag-and-chase cursor tracking).
 const TUNE_TOW: f64 = 0.125
-const TUNE_GRAB_TOW: f64 = 0.045
-const TUNE_GRAB_TOW_MAX: f64 = 32.0
+const TUNE_GRAB_STANDOFF: f64 = 14.45
+const TUNE_GRIP_NEAR_ON: f64 = 14.0
+const TUNE_GRIP_NEAR_OFF: f64 = 30.0
 const TUNE_CHASE_BASE: f64 = 280.0
 const TUNE_CHASE_GAIN: f64 = 1.45
 const TUNE_CHASE_MAX: f64 = 1500.0
@@ -36,7 +37,17 @@ const TUNE_STEP_MAX: f64 = 17.0
 const TUNE_SETTLE_AT: f64 = 2.2
 const TUNE_SIT_AFTER: f64 = 1.0
 const TUNE_SLEEP_AFTER: f64 = 2.2
-const TUNE_FACE_AFTER: f64 = 0.5
+const TUNE_PARK_R: f64 = 96.0
+const TUNE_PARK_AFTER: f64 = 0.6
+const TUNE_PARK_AMBIENT_AFTER: f64 = 0.15
+const TUNE_PARK_SPEED: f64 = 150.0
+const TUNE_PARK_TURN: f64 = 3.2
+const TUNE_PARK_TIMEOUT: f64 = 1.8
+const TUNE_PARK_DEAD_HI: f64 = 124.0
+const TUNE_PARK_DEAD_LO: f64 = 55.8
+const TUNE_PARK_ANGLE: f64 = 1.15
+const TUNE_PARK_TOP_ANGLE: f64 = 2.0
+const TUNE_PARK_TOP_MARGIN: f64 = 112.0
 const TUNE_WAKE_PX: f64 = 5.0
 const TUNE_RUN_WAKE_PX: f64 = 26.0
 const TUNE_FAST_WAKE: f64 = 0.26
@@ -455,6 +466,7 @@ pub struct CatUpdate {
     pub is_sitting: bool
     pub is_lying: bool
     pub is_ambient: bool
+    pub is_calm_idle: bool
     pub keyboard_alpha: f64
 }
 
@@ -553,16 +565,33 @@ pub struct CatController {
     pub paw_queue: Vec<PawSide>
     pub deferred_paws: Vec<PawSide>
 
+    // Idle parking state (step back to non-occluding perch before sitting/sleeping/ambient)
+    pub parking: bool
+    pub parked: bool
+    pub park_yaw: f64
+    pub park_t: f64
+
     // Grab / yarn stretch overlay
+    pub standoff: f64
     pub grab_active: bool
     pub grab_on: bool
+    pub grip_near: bool
+    pub grip_latched: bool
     pub grab_g: f64
     pub grab_h: f64
+    pub grab_dx: f64
     pub grab_dy: f64
+    pub grab_off_x: f64
     pub grab_off: f64
     pub grab_t: f64
     pub grab_x: f64
     pub grab_z: f64
+
+    // Released-yarn watch gaze (0.6s full + 0.3s fade)
+    pub watch_active: bool
+    pub watch_t: f64
+    pub watch_x: f64
+    pub watch_z: f64
 
     // Meow overlay
     pub meow_active: bool
@@ -737,15 +766,28 @@ pub fn CatController.new(x: f64, y: f64, scale: f64) -> CatController {
         paw_has_mv: false
         paw_queue: []
         deferred_paws: []
+        parking: false
+        parked: false
+        park_yaw: -TUNE_PARK_ANGLE
+        park_t: 0.0
+        standoff: 0.0
         grab_active: false
         grab_on: false
+        grip_near: false
+        grip_latched: false
         grab_g: 0.0
         grab_h: 0.0
+        grab_dx: 0.0
         grab_dy: 0.0
+        grab_off_x: 0.0
         grab_off: 0.0
         grab_t: 0.0
         grab_x: 0.0
         grab_z: 0.0
+        watch_active: false
+        watch_t: 0.0
+        watch_x: 0.0
+        watch_z: 0.0
         meow_active: false
         meow_t: 0.0
         meow_clock: 0.0
@@ -812,6 +854,30 @@ priv fn switch_clip(mut c: CatController, next: ClipId, blend_dur: f64, start_t:
     c.clip = next
     c.clip_t = start_t
     start_blend(mut c, blend_dur)
+}
+
+priv fn clear_park(mut c: CatController) {
+    c.parking = false
+    c.parked = false
+    c.park_t = 0.0
+}
+
+priv fn choose_park_angle(c: CatController) -> f64 {
+    let top_tight = c.ptr_y < TUNE_PARK_TOP_MARGIN * c.scale
+    let a_right = if top_tight { -TUNE_PARK_TOP_ANGLE } else { -TUNE_PARK_ANGLE }
+    let a_left = if top_tight { TUNE_PARK_TOP_ANGLE } else { TUNE_PARK_ANGLE }
+    let w_bound = c.bound_w / c.scale
+    let px_w = c.ptr_x / c.scale
+
+    let xr = px_w - TUNE_PARK_R * std.f64.sin(a_right)
+    let over_r = std.f64.max(0.0, std.f64.max(50.0 - xr, xr - (w_bound - 50.0)))
+    let cost_r = std.f64.abs(wrap_angle(a_right - c.yaw)) + over_r
+
+    let xl = px_w - TUNE_PARK_R * std.f64.sin(a_left)
+    let over_l = std.f64.max(0.0, std.f64.max(50.0 - xl, xl - (w_bound - 50.0)))
+    let cost_l = std.f64.abs(wrap_angle(a_left - c.yaw)) + over_l + 0.6
+
+    if cost_r <= cost_l { a_right } else { a_left }
 }
 
 priv fn start_dash(mut c: CatController) {
@@ -895,6 +961,81 @@ pub fn CatController.teleport_monitor(mut c: CatController, x: f64, y: f64, scal
     c.foot_fr.init = false
     c.foot_bl.init = false
     c.foot_br.init = false
+    c.watch_active = false
+    clear_park(mut c)
+    c.standoff = 0.0
+}
+
+priv fn rebase_foot(mut f: FootState, old_ox: f64, old_oy: f64, old_s: f64, new_ox: f64, new_oy: f64, new_s: f64) {
+    if !f.init { return }
+    let ratio = old_s / new_s
+    f.x = (old_ox + f.x * old_s - new_ox) / new_s
+    f.z = (old_oy + f.z * old_s * SIN_ELEV - new_oy) / (new_s * SIN_ELEV)
+    f.bx = (old_ox + f.bx * old_s - new_ox) / new_s
+    f.bz = (old_oy + f.bz * old_s * SIN_ELEV - new_oy) / (new_s * SIN_ELEV)
+    f.rx *= ratio
+    f.rz *= ratio
+    if f.stepping {
+        f.step_x = (old_ox + f.step_x * old_s - new_ox) / new_s
+        f.step_z = (old_oy + f.step_z * old_s * SIN_ELEV - new_oy) / (new_s * SIN_ELEV)
+        if f.has_step_t {
+            f.step_tx = (old_ox + f.step_tx * old_s - new_ox) / new_s
+            f.step_tz = (old_oy + f.step_tz * old_s * SIN_ELEV - new_oy) / (new_s * SIN_ELEV)
+        }
+    }
+}
+
+/// Rebase coordinates across a monitor boundary without teleporting the cat's absolute screen position.
+pub fn CatController.rebase_monitor(mut c: CatController, abs_x: f64, abs_y: f64, new_scale_in: f64, new_ox: f64, new_oy: f64, new_w: f64, new_h: f64) {
+    let old_ox = c.origin_x
+    let old_oy = c.origin_y
+    let old_s = c.scale
+    let new_s = if new_scale_in > 0.0 { new_scale_in } else { 1.0 }
+    let ratio = old_s / new_s
+
+    c.set_bounds(new_ox, new_oy, new_w, new_h)
+    c.scale = new_s
+
+    c.root_x = (old_ox + c.root_x * old_s - new_ox) / new_s
+    c.root_z = (old_oy + c.root_z * old_s * SIN_ELEV - new_oy) / (new_s * SIN_ELEV)
+    c.prev_target_x = (old_ox + c.prev_target_x * old_s - new_ox) / new_s
+    c.prev_target_z = (old_oy + c.prev_target_z * old_s * SIN_ELEV - new_oy) / (new_s * SIN_ELEV)
+    c.hold_x = (old_ox + c.hold_x * old_s - new_ox) / new_s
+    c.hold_z = (old_oy + c.hold_z * old_s * SIN_ELEV - new_oy) / (new_s * SIN_ELEV)
+    c.purr_hx = (old_ox + c.purr_hx * old_s - new_ox) / new_s
+    c.purr_hz = (old_oy + c.purr_hz * old_s * SIN_ELEV - new_oy) / (new_s * SIN_ELEV)
+    c.grab_x = (old_ox + c.grab_x * old_s - new_ox) / new_s
+    c.grab_z = (old_oy + c.grab_z * old_s * SIN_ELEV - new_oy) / (new_s * SIN_ELEV)
+    c.paw_hx = (old_ox + c.paw_hx * old_s - new_ox) / new_s
+    c.paw_hz = (old_oy + c.paw_hz * old_s * SIN_ELEV - new_oy) / (new_s * SIN_ELEV)
+    c.watch_x = (old_ox + c.watch_x * old_s - new_ox) / new_s
+    c.watch_z = (old_oy + c.watch_z * old_s * SIN_ELEV - new_oy) / (new_s * SIN_ELEV)
+
+    c.vel_x *= ratio
+    c.vel_z *= ratio
+    c.chase_speed *= ratio
+    c.smooth_speed *= ratio
+    c.sp_vx *= ratio
+    c.sp_vz *= ratio
+    c.sp_tx *= ratio
+    c.sp_tz *= ratio
+    c.sp_ax *= ratio
+    c.sp_az *= ratio
+
+    rebase_foot(mut c.foot_fl, old_ox, old_oy, old_s, new_ox, new_oy, new_s)
+    rebase_foot(mut c.foot_fr, old_ox, old_oy, old_s, new_ox, new_oy, new_s)
+    rebase_foot(mut c.foot_bl, old_ox, old_oy, old_s, new_ox, new_oy, new_s)
+    rebase_foot(mut c.foot_br, old_ox, old_oy, old_s, new_ox, new_oy, new_s)
+
+    let lx = clamp_f64(abs_x - new_ox, 0.0, c.bound_w)
+    let ly = clamp_f64(abs_y - new_oy, 0.0, c.bound_h)
+    c.ptr_x = lx
+    c.ptr_y = ly
+    c.ptr_seen = true
+    c.quiet_ref_x = lx
+    c.quiet_ref_y = ly
+    c.hist.clear()
+    c.shake.reset()
 }
 
 pub fn CatController.pointer_move(mut c: CatController, abs_x: f64, abs_y: f64, t_ms: f64) {
@@ -937,6 +1078,7 @@ pub fn CatController.pointer_move(mut c: CatController, abs_x: f64, abs_y: f64, 
 pub fn CatController.scroll(mut c: CatController, dx: f64, dy: f64, t_ms: f64) {
     let val = if std.f64.abs(dy) >= std.f64.abs(dx) { dy } else { dx }
     if val == 0.0 { return }
+    clear_park(mut c)
     c.roll_d += clamp_f64(val, -600.0, 600.0)
     c.roll_dir = sign_f64(val)
     let base_t = std.f64.min(t_ms, c.now_ms + 100.0)
@@ -1014,6 +1156,9 @@ priv fn queue_paw(mut c: CatController, side: PawSide) {
 
 pub fn CatController.press(mut c: CatController, side: PawSide, abs_x: f64, abs_y: f64, t_ms: f64) {
     c.pointer_move(abs_x, abs_y, t_ms)
+    clear_park(mut c)
+    c.standoff = 0.0
+    c.watch_active = false
     c.quiet_s = 0.0
     c.quiet_ref_x = c.ptr_x
     c.quiet_ref_y = c.ptr_y
@@ -1026,7 +1171,7 @@ pub fn CatController.press(mut c: CatController, side: PawSide, abs_x: f64, abs_
         }
         return
     }
-    let far = std.f64.hypot(to_world_x(c, c.ptr_x) - c.root_x, to_world_z(c, c.ptr_y) - c.root_z) > c.facts.reach + 45.0
+    let far = std.f64.hypot(to_world_x(c, c.ptr_x) - c.root_x, to_world_z(c, c.ptr_y) - c.root_z) > c.facts.reach + 60.0
     if c.dash_active || (far && c.hold_w < 0.3) {
         wake_up(mut c, true)
         c.deferred_paws = [side]
@@ -1037,6 +1182,7 @@ pub fn CatController.press(mut c: CatController, side: PawSide, abs_x: f64, abs_
 
 pub fn CatController.meow(mut c: CatController, loud_in: f64) {
     if c.clip is .SpinFall { return }
+    clear_park(mut c)
     let loud = clamp_f64(loud_in, 0.0, 1.0)
     c.quiet_s = 0.0
     c.quiet_tol = 0.0
@@ -1070,9 +1216,11 @@ pub fn CatController.meow(mut c: CatController, loud_in: f64) {
     }
 }
 
-pub fn CatController.grab(mut c: CatController, height: f64, dy: f64) -> bool {
+pub fn CatController.grab(mut c: CatController, height: f64, dx: f64, dy: f64) -> bool {
     if c.clip is .SpinFall { return false }
+    clear_park(mut c)
     c.face_active = false
+    c.watch_active = false
     c.deferred_paws.clear()
     c.paw_active = false
     c.paw_queue.clear()
@@ -1083,21 +1231,37 @@ pub fn CatController.grab(mut c: CatController, height: f64, dy: f64) -> bool {
         c.gait = .Idle
     }
     let prev_g = if c.grab_active { c.grab_g } else { 0.0 }
+    let prev_off_x = if c.grab_active { c.grab_off_x } else { 0.0 }
     let prev_off = if c.grab_active { c.grab_off } else { 0.0 }
     let prev_t = if c.grab_active { c.grab_t } else { 0.0 }
     c.grab_active = true
     c.grab_on = true
     c.grab_g = prev_g
     c.grab_h = height
+    c.grab_dx = dx
     c.grab_dy = dy
+    c.grab_off_x = prev_off_x
     c.grab_off = prev_off
     c.grab_t = prev_t
     true
 }
 
+pub fn CatController.set_grab_offset(mut c: CatController, dx: f64, dy: f64) {
+    c.grab_dx = dx
+    c.grab_dy = dy
+}
+
+pub fn CatController.set_watch_target(mut c: CatController, abs_x: f64, abs_y_floor: f64) {
+    c.watch_x = to_world_x(c, abs_x - c.origin_x)
+    c.watch_z = to_world_z(c, abs_y_floor - c.origin_y)
+}
+
 pub fn CatController.drop(mut c: CatController) {
     if c.grab_active {
         c.grab_on = false
+        c.grip_near = false
+        c.watch_active = true
+        c.watch_t = 0.0
     }
 }
 
@@ -1167,7 +1331,7 @@ priv fn step_kinematics(mut c: CatController, dt: f64, tx: f64, tz: f64, vx: f64
     let dist = std.f64.hypot(ix, iz)
     let d_safe = if dist > 1e-6 { dist } else { 1e-6 }
     let speed_e = std.f64.hypot(vx, vz * ELEV_POW)
-    let reach = c.facts.reach
+    let reach = c.facts.reach + c.standoff
 
     if !c.fleeing && c.back_accum > 7.0 && speed_e > 110.0 && c.hold_w == 0.0 && !c.face_active {
         c.fleeing = true
@@ -1189,6 +1353,8 @@ priv fn step_kinematics(mut c: CatController, dt: f64, tx: f64, tz: f64, vx: f64
     let jz = iz + lz
     if c.face_active {
         c.desired_yaw = wrap_angle(c.desired_yaw + clamp_f64(wrap_angle(c.face_to - c.desired_yaw), -c.face_w * dt, c.face_w * dt))
+    } else if c.parking {
+        c.desired_yaw = wrap_angle(c.desired_yaw + clamp_f64(wrap_angle(c.park_yaw - c.desired_yaw), -TUNE_PARK_TURN * dt, TUNE_PARK_TURN * dt))
     } else if c.fleeing {
         c.desired_yaw = std.f64.atan2(vx, vz)
     } else if c.hold_w < 0.3 && std.f64.hypot(jx, jz) > mix(0.45, 0.2, smoothstep(150.0, 420.0, speed_e)) * reach {
@@ -1219,38 +1385,41 @@ priv fn step_kinematics(mut c: CatController, dt: f64, tx: f64, tz: f64, vx: f64
         c.root_z += sz * k
         c.chase_speed = 0.0
         c.dash_active = false
+    } else if c.parking {
+        let sx = tx - reach * std.f64.sin(c.yaw) - c.root_x
+        let sz = tz - reach * std.f64.cos(c.yaw) - c.root_z
+        let u = std.f64.hypot(sx, sz)
+        if u > 1e-6 {
+            let step_u = std.f64.min(u * (1.0 - std.f64.exp(-dt / TUNE_BACK_LAG)), TUNE_PARK_SPEED * dt)
+            c.root_x += sx / u * step_u
+            c.root_z += sz / u * step_u
+        }
+        c.chase_speed = 0.0
+        c.dash_active = false
     } else if d_safe > reach {
         let excess = d_safe - reach
-        if c.grab_active && c.grab_on {
-            let rem = std.f64.min(excess * std.f64.exp(-dt / TUNE_GRAB_TOW), TUNE_GRAB_TOW_MAX)
-            c.root_x += ix / d_safe * (excess - rem)
-            c.root_z += iz / d_safe * (excess - rem)
-            c.chase_speed = 0.0
-            c.dash_active = false
+        let proj = std.f64.max(ELEV_POW, std.f64.hypot(ix, iz * ELEV_POW) / d_safe)
+        let excess_e = excess * proj
+        let align = mix(0.35, 1.0, smoothstep(-0.35, 0.75, std.f64.cos(w_ang)))
+        let cap_e = if c.dash_active { TUNE_CHASE_MAX * 1.15 } else { TUNE_CHASE_MAX }
+        let v_brake = std.f64.sqrt(2.0 * TUNE_CHASE_DECEL * excess_e)
+        let v_curve = std.f64.min(excess_e / TUNE_TOW, TUNE_CHASE_BASE + excess_e * TUNE_CHASE_GAIN)
+        let desired_e = std.f64.min(cap_e, std.f64.min(v_brake, v_curve)) * align
+        if desired_e > c.chase_speed {
+            c.chase_speed = std.f64.min(desired_e, c.chase_speed + TUNE_CHASE_ACCEL * align * dt)
         } else {
-            let proj = std.f64.max(ELEV_POW, std.f64.hypot(ix, iz * ELEV_POW) / d_safe)
-            let excess_e = excess * proj
-            let align = mix(0.35, 1.0, smoothstep(-0.35, 0.75, std.f64.cos(w_ang)))
-            let cap_e = if c.dash_active { TUNE_CHASE_MAX * 1.15 } else { TUNE_CHASE_MAX }
-            let v_brake = std.f64.sqrt(2.0 * TUNE_CHASE_DECEL * excess_e)
-            let v_curve = std.f64.min(excess_e / TUNE_TOW, TUNE_CHASE_BASE + excess_e * TUNE_CHASE_GAIN)
-            let desired_e = std.f64.min(cap_e, std.f64.min(v_brake, v_curve)) * align
-            if desired_e > c.chase_speed {
-                c.chase_speed = std.f64.min(desired_e, c.chase_speed + TUNE_CHASE_ACCEL * align * dt)
-            } else {
-                c.chase_speed = std.f64.max(desired_e, c.chase_speed - TUNE_CHASE_DECEL * dt)
-            }
-            let step = std.f64.min(excess, (c.chase_speed / proj) * dt)
-            c.root_x += ix / d_safe * step
-            c.root_z += iz / d_safe * step
-            if excess - step < 15.0 { c.dash_active = false }
+            c.chase_speed = std.f64.max(desired_e, c.chase_speed - TUNE_CHASE_DECEL * dt)
         }
+        let step = std.f64.min(excess, (c.chase_speed / proj) * dt)
+        c.root_x += ix / d_safe * step
+        c.root_z += iz / d_safe * step
+        if excess - step < 15.0 { c.dash_active = false }
     } else {
         c.chase_speed *= std.f64.exp(-dt / 0.055)
         c.dash_active = false
     }
 
-    if !c.face_active && !c.dash_active {
+    if !c.face_active && !c.dash_active && !c.parking {
         let ix2 = tx - c.root_x
         let iz2 = tz - c.root_z
         let d2 = std.f64.hypot(ix2, iz2)
@@ -1496,8 +1665,20 @@ priv fn apply_secondary_motion(mut c: CatController, mut p: Pose, dt: f64, nvx: 
     p.tail.curl_side -= swish * 1.5
     p.tail.curl_up += soft_tanh(y_lag * 0.05, 0.3)
 
-    let dx = wx + nvx * TUNE_LOOK - c.root_x
-    let dz = wz + nvz * TUNE_LOOK - c.root_z
+    let gx_t = wx + nvx * TUNE_LOOK
+    let gz_t = wz + nvz * TUNE_LOOK
+    if c.watch_active {
+        c.watch_t += dt
+        if c.watch_t >= 0.9 {
+            c.watch_active = false
+        } else {
+            let ww = if c.watch_t < 0.6 { 1.0 } else { clamp_f64(1.0 - (c.watch_t - 0.6) / 0.3, 0.0, 1.0) }
+            gx_t = mix(gx_t, c.watch_x, ww)
+            gz_t = mix(gz_t, c.watch_z, ww)
+        }
+    }
+    let dx = gx_t - c.root_x
+    let dz = gz_t - c.root_z
     let dist = std.f64.hypot(dx, dz)
     let g_yaw: f64 = 0.0
     let g_ex: f64 = 0.0
@@ -1689,15 +1870,16 @@ priv fn solve_feet(mut c: CatController, mut p: Pose, dt: f64, air_y: f64) {
     let cy = std.f64.cos(c.yaw)
     let sy = std.f64.sin(c.yaw)
     if c.grab_active && !c.paw_active && c.grab_g > 0.02 {
-        let rx = c.prev_target_x - (c.root_x + c.facts.reach * sy)
-        let rz = c.prev_target_z - (c.root_z + c.facts.reach * cy)
+        let eff_reach = c.facts.reach + c.standoff
+        let rx = c.prev_target_x - (c.root_x + eff_reach * sy)
+        let rz = c.prev_target_z - (c.root_z + eff_reach * cy)
         let d = std.f64.hypot(rx, rz)
         if d > 26.0 {
             rx *= 26.0 / d
             rz *= 26.0 / d
         }
-        c.grab_x = c.root_x + c.facts.reach * sy + rx
-        c.grab_z = c.root_z + c.facts.reach * cy + rz
+        c.grab_x = c.root_x + eff_reach * sy + rx
+        c.grab_z = c.root_z + eff_reach * cy + rz
         fl_ox = rx * c.grab_g
         fl_oz = rz * c.grab_g
         fr_ox = fl_ox
@@ -1754,7 +1936,9 @@ pub fn CatController.update(mut c: CatController, dt_in: f64, t_ms: f64) -> CatU
     c.quiet_s += dt
     let wake_thresh = std.f64.max(
         c.quiet_tol,
-        if c.clip is .Sleep | .LieDown { TUNE_WAKE_PX } else if is_rest_clip(c.clip) { 3.5 } else { 2.5 }
+        if c.clip is .Sleep | .LieDown { TUNE_WAKE_PX }
+        else if c.parking || c.parked || (c.clip is .Sit | .Loading | .Typing) { 15.0 * c.scale }
+        else { 2.5 }
     )
     let moved = moved_dist > wake_thresh
 
@@ -1771,6 +1955,7 @@ pub fn CatController.update(mut c: CatController, dt_in: f64, t_ms: f64) -> CatU
     if c.pending_shake is .Some(sh_clip) {
         c.pending_shake = .None
         if !(sh_clip is .Purr360 && c.clip is .SpinFall) {
+            clear_park(mut c)
             c.paw_active = false
             c.paw_queue.clear()
             c.deferred_paws.clear()
@@ -1793,6 +1978,7 @@ pub fn CatController.update(mut c: CatController, dt_in: f64, t_ms: f64) -> CatU
     c.roll_d = 0.0
     let rolling_input = c.now_ms < c.roll_until_ms
     if rolling_input && !(c.clip is .Roll | .SpinFall) && !c.paw_active && c.deferred_paws.is_empty() && !c.grab_active {
+        clear_park(mut c)
         c.face_active = false
         switch_clip(mut c, .Roll, 0.15, 0.0)
         c.roll_v = 0.0
@@ -1860,11 +2046,12 @@ pub fn CatController.update(mut c: CatController, dt_in: f64, t_ms: f64) -> CatU
         .Sit | .LieDown | .Sleep => {
             c.clip_t += dt / dur
             if moved {
+                clear_park(mut c)
                 wake_up(mut c, moved_dist > TUNE_RUN_WAKE_PX || p_speed > 260.0)
             } else if c.ambient_kind is .Loading | .Typing {
                 if c.clip is .LieDown | .Sleep {
                     wake_up(mut c, true)
-                } else {
+                } else if c.parked {
                     let target_amb: ClipId = if c.ambient_kind is .Loading { .Loading } else { .Typing }
                     switch_clip(mut c, target_amb, 0.28, 0.0)
                     c.quiet_s = 0.0
@@ -1879,6 +2066,7 @@ pub fn CatController.update(mut c: CatController, dt_in: f64, t_ms: f64) -> CatU
             c.clip_t += dt / dur
             c.quiet_s = 0.0
             if moved {
+                clear_park(mut c)
                 switch_clip(mut c, .Idle, 0.14, 0.0)
                 c.gait = .Idle
                 c.idle_phase = 0.0
@@ -1886,13 +2074,14 @@ pub fn CatController.update(mut c: CatController, dt_in: f64, t_ms: f64) -> CatU
                 switch_clip(mut c, .Typing, 0.24, 0.0)
             } else if !(c.ambient_kind is .Loading) {
                 switch_clip(mut c, .Sit, 0.34, 0.0)
-                c.quiet_s = 0.0
+                c.quiet_s = TUNE_SIT_AFTER
             }
         }
         .Typing => {
             c.clip_t += dt / dur * c.ambient_rate
             c.quiet_s = 0.0
             if moved {
+                clear_park(mut c)
                 switch_clip(mut c, .Idle, 0.14, 0.0)
                 c.gait = .Idle
                 c.idle_phase = 0.0
@@ -1900,7 +2089,7 @@ pub fn CatController.update(mut c: CatController, dt_in: f64, t_ms: f64) -> CatU
                 switch_clip(mut c, .Loading, 0.24, 0.0)
             } else if !(c.ambient_kind is .Typing) {
                 switch_clip(mut c, .Sit, 0.34, 0.0)
-                c.quiet_s = 0.0
+                c.quiet_s = TUNE_SIT_AFTER
             }
         }
         .Roll => {
@@ -1936,19 +2125,55 @@ pub fn CatController.update(mut c: CatController, dt_in: f64, t_ms: f64) -> CatU
         c.quiet_ref_y = c.ptr_y
         c.quiet_tol = 0.0
         if c.face_active && moved_dist > 0.0 { c.face_active = false }
+        if c.parking { clear_park(mut c) }
     }
-    let away = std.f64.hypot(to_world_x(c, c.ptr_x) - c.root_x, to_world_z(c, c.ptr_y) - c.root_z) - c.facts.reach
-    if c.paw_active || c.dash_active || away > 12.0 || c.chase_speed > 20.0 {
-        c.quiet_s = std.f64.min(c.quiet_s, 0.05)
+
+    let park_so = TUNE_PARK_R - c.facts.reach
+    let fast_ptr = p_speed > 260.0 * c.scale
+    if c.parking && (fast_ptr || c.grab_active || c.paw_active || c.dash_active || !(c.clip is .Idle)) {
+        clear_park(mut c)
     }
 
     let holding_shake = !c.grab_active && c.last_shake.n >= 2 && !is_trick_clip(c.clip)
     if c.grab_active {
+        let target_off_x = if c.grab_on { c.grab_dx } else { 0.0 }
         let target_off = if c.grab_on { c.grab_dy } else { 0.0 }
-        c.grab_off += (target_off - c.grab_off) * (1.0 - std.f64.exp(-dt / 0.06))
+        let off_tau = if c.grab_on { 0.06 } else { 0.14 }
+        let ga = 1.0 - std.f64.exp(-dt / off_tau)
+        c.grab_off_x += (target_off_x - c.grab_off_x) * ga
+        c.grab_off += (target_off - c.grab_off) * ga
+    } else {
+        c.grab_off_x = 0.0
+        c.grab_off = 0.0
     }
-    let wx = to_world_x(c, c.ptr_x)
+    let wx = to_world_x(c, c.ptr_x + (if c.grab_active { c.grab_off_x } else { 0.0 }))
     let wz = to_world_z(c, c.ptr_y + (if c.grab_active { c.grab_off } else { 0.0 }))
+    let dist_to_ptr = std.f64.hypot(wx - c.root_x, wz - c.root_z)
+
+    // Unpark only in Idle or Wake so standoff does not drop while sitting/lying/sleeping.
+    if c.parked && (c.clip is .Idle | .Wake) {
+        if dist_to_ptr > TUNE_PARK_DEAD_HI || dist_to_ptr < TUNE_PARK_DEAD_LO || fast_ptr || c.grab_active || c.paw_active {
+            clear_park(mut c)
+        }
+    }
+
+    if c.parking {
+        c.park_t += dt
+        c.standoff = std.f64.min(park_so, c.standoff + TUNE_PARK_SPEED * dt)
+    } else if c.parked {
+        c.standoff = park_so
+    } else {
+        let standoff_target: f64 = if c.grab_active && c.grab_on { TUNE_GRAB_STANDOFF } else { 0.0 }
+        c.standoff += (standoff_target - c.standoff) * (1.0 - std.f64.exp(-dt / 0.1))
+        if !c.grab_on && c.standoff < 0.05 { c.standoff = 0.0 }
+    }
+
+    let eff_r = c.facts.reach + c.standoff
+    // While parked inside the deadzone, treat away as 0 so quiet_s advances into Sit/Sleep power saving.
+    let away = if c.parked { 0.0 } else { dist_to_ptr - eff_r }
+    if c.paw_active || c.dash_active || (!c.parking && (away > 12.0 || c.chase_speed > 20.0)) {
+        c.quiet_s = std.f64.min(c.quiet_s, 0.05)
+    }
     let nvx = pv.x / c.scale
     let nvz = pv.y / (c.scale * SIN_ELEV)
     let fx = wx
@@ -1984,13 +2209,14 @@ pub fn CatController.update(mut c: CatController, dt_in: f64, t_ms: f64) -> CatU
     }
 
     let idle_calm = (c.clip is .Idle) && !c.grab_active && !c.paw_active && !c.dash_active && c.hold_w == 0.0 && (c.gait is .Idle) && away <= 12.0 && c.chase_speed <= 20.0
-    if idle_calm && !c.face_active && c.quiet_s > TUNE_FACE_AFTER {
-        let pref = preferred_face_angle(c)
-        if std.f64.abs(wrap_angle(pref - c.yaw)) > 0.25 {
-            c.face_active = true
-            c.face_to = pref
-            c.face_w = 95.0 / c.facts.reach
-        }
+    let want_ambient = c.ambient_kind is .Loading | .Typing
+    let park_delay = if want_ambient { TUNE_PARK_AMBIENT_AFTER } else { TUNE_PARK_AFTER }
+    if idle_calm && !c.face_active && !c.meow_active && !c.parking && !c.parked && c.quiet_s >= park_delay {
+        c.parking = true
+        c.park_t = 0.0
+        c.park_yaw = choose_park_angle(c)
+        c.quiet_ref_x = c.ptr_x
+        c.quiet_ref_y = c.ptr_y
     }
     if idle_calm && !c.face_active && c.meow_active && c.meow_t < 0.5 && std.f64.cos(c.yaw) < 0.45 {
         c.face_active = true
@@ -2006,7 +2232,7 @@ pub fn CatController.update(mut c: CatController, dt_in: f64, t_ms: f64) -> CatU
         c.desired_yaw = c.yaw
     }
 
-    if !(c.clip is .SpinFall) && !is_rest_clip(c.clip) && !is_ambient_clip(c.clip) && !(c.clip is .Wake && c.clip_full_wake) {
+    if !(c.clip is .SpinFall) && !is_rest_clip(c.clip) && !is_ambient_clip(c.clip) && !(c.clip is .Wake && c.clip_full_wake) && !c.parked {
         let steps_f = std.f64.max(1.0, std.f64.ceil(dt / 0.006))
         let steps = steps_f.to_i32()
         let sub_dt = dt / steps_f
@@ -2028,6 +2254,24 @@ pub fn CatController.update(mut c: CatController, dt_in: f64, t_ms: f64) -> CatU
     }
     c.prev_target_x = fx
     c.prev_target_z = fz
+
+    if c.parking {
+        let tgt_x = fx - TUNE_PARK_R * std.f64.sin(c.park_yaw)
+        let tgt_z = fz - TUNE_PARK_R * std.f64.cos(c.park_yaw)
+        let pos_err = std.f64.hypot(tgt_x - c.root_x, tgt_z - c.root_z)
+        let ang_err = std.f64.abs(wrap_angle(c.park_yaw - c.yaw))
+        if (c.standoff >= park_so - 0.5 && ang_err < 0.06 && pos_err < 3.0) || c.park_t >= TUNE_PARK_TIMEOUT {
+            c.parking = false
+            c.parked = true
+            c.standoff = park_so
+            c.vel_x = 0.0
+            c.vel_z = 0.0
+            c.chase_speed = 0.0
+            c.yaw_vel = 0.0
+            c.quiet_ref_x = c.ptr_x
+            c.quiet_ref_y = c.ptr_y
+        }
+    }
 
     let cy = std.f64.cos(c.yaw)
     let sy = std.f64.sin(c.yaw)
@@ -2051,13 +2295,12 @@ pub fn CatController.update(mut c: CatController, dt_in: f64, t_ms: f64) -> CatU
     let eff_speed = c.smooth_speed * persp
     if c.clip is .Idle {
         let prev_gait = c.gait
-        if c.grab_active && c.gait is .Run { c.gait = .Walk }
         c.walk_off_t = if eff_speed < TUNE_WALK_OFF { c.walk_off_t + dt } else { 0.0 }
         if c.gait is .Run {
             if eff_speed < TUNE_RUN_OFF {
                 c.gait = if eff_speed < TUNE_WALK_ON { .Idle } else { .Walk }
             }
-        } else if eff_speed > TUNE_RUN_ON && !c.grab_active {
+        } else if eff_speed > TUNE_RUN_ON {
             c.run_on_t += dt
             if c.run_on_t > 0.07 * (1.0 - smoothstep(190.0, 290.0, eff_speed)) {
                 c.gait = .Run
@@ -2114,12 +2357,15 @@ pub fn CatController.update(mut c: CatController, dt_in: f64, t_ms: f64) -> CatU
     }
     c.air_lift += (target_air - c.air_lift) * (1.0 - std.f64.exp(-dt / 0.03))
 
-    if idle_calm && !c.face_active && (c.ambient_kind is .Loading | .Typing) {
-        let target_amb: ClipId = if c.ambient_kind is .Loading { .Loading } else { .Typing }
-        switch_clip(mut c, target_amb, 0.28, 0.0)
-        c.quiet_s = 0.0
-    } else if idle_calm && !c.face_active && c.quiet_s > TUNE_SIT_AFTER {
-        switch_clip(mut c, .Sit, 0.34, 0.0)
+    if c.parked && (c.clip is .Idle) && !c.face_active && !c.grab_active && !c.paw_active && !c.dash_active && c.hold_w == 0.0 {
+        if c.ambient_kind is .Loading | .Typing {
+            let target_amb: ClipId = if c.ambient_kind is .Loading { .Loading } else { .Typing }
+            switch_clip(mut c, target_amb, 0.28, 0.0)
+            c.quiet_s = 0.0
+        } else if c.quiet_s > TUNE_SIT_AFTER {
+            switch_clip(mut c, .Sit, 0.34, 0.0)
+            c.quiet_s = TUNE_SIT_AFTER
+        }
     }
 
     // Evaluate base pose for current clip.
@@ -2153,15 +2399,29 @@ pub fn CatController.update(mut c: CatController, dt_in: f64, t_ms: f64) -> CatU
         apply_paw_overlay(mut c, mut pose, dt)
     }
 
-    // Apply yarn grab stretch overlay.
+    // Apply yarn grab stretch overlay (with near/far hysteresis so cat sprints when ball is flicked away).
     if c.grab_active {
-        let near = !c.dash_active && std.f64.hypot(wx - c.root_x, wz - c.root_z) < c.facts.reach + 34.0
+        let grip_excess = std.f64.hypot(wx - c.root_x, wz - c.root_z) - (c.facts.reach + c.standoff)
+        if c.grab_on && !c.dash_active {
+            if grip_excess < TUNE_GRIP_NEAR_ON {
+                c.grip_near = true
+            } else if grip_excess > TUNE_GRIP_NEAR_OFF {
+                c.grip_near = false
+            }
+        } else {
+            c.grip_near = false
+        }
         c.grab_t += dt
-        let g_target: f64 = if c.grab_on && near && c.clip is .Idle { 1.0 } else { 0.0 }
-        c.grab_g += (g_target - c.grab_g) * (1.0 - std.f64.exp(-dt / 0.075))
+        let g_target: f64 = if c.grab_on && !c.dash_active && c.grip_near && c.clip is .Idle { 1.0 } else { 0.0 }
+        let g_tau = if g_target > c.grab_g { 0.075 } else { 0.14 }
+        c.grab_g += (g_target - c.grab_g) * (1.0 - std.f64.exp(-dt / g_tau))
         if (c.clip is .SpinFall) || (!c.grab_on && c.grab_g < 0.01) {
             c.grab_active = false
+            c.grip_near = false
+            c.grip_latched = false
         } else {
+            if c.grab_g > 0.25 { c.grip_latched = true }
+            else if c.grab_g < 0.05 { c.grip_latched = false }
             let st = clip_stretch_at(frac(c.grab_t / ClipId.Stretch.duration()), c.grab_h)
             let g = c.grab_g
             pose.pelvis.x = mix(pose.pelvis.x, st.pelvis.x, g * 0.85)
@@ -2344,7 +2604,7 @@ pub fn CatController.update(mut c: CatController, dt_in: f64, t_ms: f64) -> CatU
         scale: c.scale
         hotspot_x: c.origin_x + c.ptr_x
         hotspot_y: c.origin_y + c.ptr_y
-        has_grip: c.grab_active && c.grab_g > 0.02
+        has_grip: c.grip_latched
         grip_x: c.origin_x + to_screen_x(c, c.grab_x)
         grip_y: c.origin_y + to_screen_y(c, c.grab_z)
         grip_g: c.grab_g
@@ -2354,6 +2614,7 @@ pub fn CatController.update(mut c: CatController, dt_in: f64, t_ms: f64) -> CatU
         is_sitting: c.clip is .Sit && !c.blend_active && !c.meow_active && !c.paw_active
         is_lying: c.clip is .LieDown && !c.blend_active
         is_ambient: is_ambient_clip(c.clip) && !c.blend_active && !c.meow_active && !c.paw_active
+        is_calm_idle: (c.clip is .Idle) && (c.gait is .Idle) && !c.blend_active && !c.meow_active && !c.paw_active && c.smooth_speed < 5.0
         keyboard_alpha: c.keyboard_alpha
     }
 }

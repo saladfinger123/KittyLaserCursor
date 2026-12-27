@@ -163,14 +163,21 @@ public static class PeResourceEmbedder {
 }
 "@
     }
-    for ($attempt = 1; $attempt -le 12; $attempt++) {
-        try {
-            [PeResourceEmbedder]::Embed($ExeFile, $IcoFile, $ManifestFile)
-            return
-        } catch {
-            if ($attempt -eq 12) { throw }
-            Start-Sleep -Milliseconds (300 * $attempt)
+    $workFile = "$ExeFile.bin"
+    Copy-Item -LiteralPath $ExeFile -Destination $workFile -Force
+    try {
+        for ($attempt = 1; $attempt -le 8; $attempt++) {
+            try {
+                [PeResourceEmbedder]::Embed($workFile, $IcoFile, $ManifestFile)
+                Move-Item -LiteralPath $workFile -Destination $ExeFile -Force
+                return
+            } catch {
+                if ($attempt -eq 8) { throw }
+                Start-Sleep -Milliseconds (250 * $attempt)
+            }
         }
+    } finally {
+        if (Test-Path -LiteralPath $workFile) { Remove-Item -LiteralPath $workFile -Force -ErrorAction SilentlyContinue }
     }
 }
 

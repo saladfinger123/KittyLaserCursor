@@ -51,6 +51,8 @@ pub const CURSOR_KIND_WAIT: i32 = 1
 pub const CURSOR_KIND_APPSTARTING: i32 = 2
 pub const CURSOR_KIND_HAND: i32 = 3
 pub const CURSOR_KIND_IBEAM: i32 = 4
+pub const CURSOR_KIND_SIZE: i32 = 5
+pub const CURSOR_KIND_CROSS: i32 = 6
 
 pub const WAIT_TIMEOUT_OR_TIMER: i32 = 0
 pub const WAIT_GUARD_EXITED: i32 = 1
