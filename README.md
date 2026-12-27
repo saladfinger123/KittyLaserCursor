@@ -1,13 +1,21 @@
 <p align="center"><img src="Assets/AppIcon.png" width="136" alt="KittyLaserCursor Logo - 极简扁平猫头与红激光点"></p>
 <h1 align="center">KittyLaserCursor（Blood 实时 3D 矢量引擎 · Windows x64 / ARM64）</h1>
 
+<p align="center">
+  <img src="https://img.shields.io/badge/Language-Blood%2073.7%25-E63946?style=flat-square" alt="Language: Blood 73.7%">
+  <img src="https://img.shields.io/badge/FFI%20Bridge-C%2B%2B17%2016.8%25-3B82F6?style=flat-square" alt="FFI Bridge: C++17 16.8%">
+  <img src="https://img.shields.io/badge/Platform-Windows%20ARM64%20%7C%20x64-0078D6?style=flat-square" alt="Platform: Windows ARM64 | x64">
+  <a href="https://github.com/saladfinger123/KittyLaserCursor/releases/latest"><img src="https://img.shields.io/github/v/release/saladfinger123/KittyLaserCursor?style=flat-square&color=10B981" alt="Latest Release"></a>
+  <img src="https://img.shields.io/badge/License-MIT-6B7280?style=flat-square" alt="License: MIT">
+</p>
+
 > **隐私声明**
 >
 > KittyLaserCursor 是一款本地桌面光标动画工具，不提供远程控制功能，也不保存或上传任何鼠标轨迹。应用仅在本机处理鼠标位置、点击与滚轮事件以驱动桌面小猫动画；自动更新仅向 GitHub Releases API 查询公开版本元数据。
 
 **KittyLaserCursor** 使用 **Blood** 编程语言实现完整的实时 3D 骨骼解算、SDF 轮廓追踪、16 套程序化动画片段、五次 Hermite 姿态混合与 3D 毛线球物理，通过原生 **Direct2D (`d2d1.dll`)** 在 **Windows ARM64 (`PE 0xAA64`)** 与 **Windows x64 (`PE 0x8664`)** 上实时矢量渲染，让桌面小猫以自然的有限加减速滞后追赶你的红色激光点光标。
 
-运行时无需 WebView2、.NET、Node.js 或任何预烘焙贴图包，单一独立可执行文件仅 **~900 KB**。
+运行时无需 WebView2、.NET、Node.js 或任何预烘焙贴图包，单一独立可执行文件仅 **~760 KB（ARM64）/ ~850 KB（x64）**。
 
 ## 下载与安装
 
@@ -39,6 +47,10 @@
   - 偏好文件保存于 `%LOCALAPPDATA%\KittyLaserCursor\preferences.txt`（自动兼容迁移旧版路径）
 
 ## 架构设计
+
+> **关于 GitHub 侧边栏语言统计的说明**
+>
+> GitHub Linguist 尚未收录 `.blood` 文件扩展名，因此仓库侧边栏仅对辅助代码（C++ FFI 桥接、Inno Setup 与 PowerShell）做了百分比归一化。实际全仓代码构成如下：**Blood 73.7%**（12 个文件 / 8,021 行）、**C++17 16.8%**（1 个 Win32/Direct2D 桥接文件 / 1,769 行）、**Inno Setup 6.5%**（2 个文件 / 529 行）、**PowerShell 3.0%**（1 个构建脚本 / 273 行）。
 
 | 文件 | 语言 | 职责 |
 | --- | --- | --- |
