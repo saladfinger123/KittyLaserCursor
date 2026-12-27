@@ -1,6 +1,6 @@
 namespace catcursor
 
-/// CLI modes supported by CatCursor (matching upstream Windows v1.2.0).
+/// CLI modes supported by KittyLaserCursor.
 @derive(Copy, Eq)
 pub enum RunMode {
     Normal
@@ -113,7 +113,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
                 let code = run_app(false)
                 if code != 0 {
                     let _ = Win32.restore_cursor_scheme()
-                    Win32.show_error_box("猫猫光标", "猫猫光标运行失败，已尝试恢复系统指针。")
+                    Win32.show_error_box("KittyLaserCursor", "KittyLaserCursor 运行失败，已尝试恢复系统指针。")
                 }
                 Win32.uninit_com()
                 Win32.close_handle(single)

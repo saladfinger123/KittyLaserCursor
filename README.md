@@ -1,20 +1,20 @@
-<p align="center"><img src="Assets/AppIcon.png" width="136" alt="黑猫伸爪推着一团金色毛线"></p>
-<h1 align="center">KittyLaserCursor · 猫猫光标（Blood 实时 3D 矢量引擎 · Windows x64 / ARM64）</h1>
+<p align="center"><img src="Assets/AppIcon.png" width="136" alt="KittyLaserCursor Logo - 黑猫扑向红色激光点"></p>
+<h1 align="center">KittyLaserCursor（Blood 实时 3D 矢量引擎 · Windows x64 / ARM64）</h1>
 
 > **隐私声明**
 >
-> 猫猫光标是一款本地光标动画工具，不提供远程控制功能，也不保存或上传任何鼠标轨迹。应用仅在本机处理鼠标位置、点击与滚轮事件以驱动桌面小猫动画；自动更新仅向 GitHub Releases API 查询公开版本元数据。
+> KittyLaserCursor 是一款本地桌面光标动画工具，不提供远程控制功能，也不保存或上传任何鼠标轨迹。应用仅在本机处理鼠标位置、点击与滚轮事件以驱动桌面小猫动画；自动更新仅向 GitHub Releases API 查询公开版本元数据。
 
-本项目是对 [SpaceX-Vision/CatCursor](https://github.com/SpaceX-Vision/CatCursor) 的完整重写，动画与交互机制直接对标 [cat-cursor-xi.vercel.app/#play](https://cat-cursor-xi.vercel.app/#play)：使用 **Blood** 编程语言实现完整的实时 3D 骨骼解算、SDF 轮廓追踪、16 套程序化动画片段、五次 Hermite 姿态混合与 3D 毛线球物理，通过原生 **Direct2D (`d2d1.dll`)** 在 **Windows ARM64 (`PE 0xAA64`)** 与 **Windows x64 (`PE 0x8664`)** 上实时矢量渲染。
+**KittyLaserCursor** 使用 **Blood** 编程语言实现完整的实时 3D 骨骼解算、SDF 轮廓追踪、16 套程序化动画片段、五次 Hermite 姿态混合与 3D 毛线球物理，通过原生 **Direct2D (`d2d1.dll`)** 在 **Windows ARM64 (`PE 0xAA64`)** 与 **Windows x64 (`PE 0x8664`)** 上实时矢量渲染，让桌面小猫以自然的有限加减速滞后追赶你的红色激光点光标。
 
-运行时无需 WebView2、.NET、Node.js 或任何预烘焙贴图包，单一独立可执行文件仅 **~790 KB**。
+运行时无需 WebView2、.NET、Node.js 或任何预烘焙贴图包，单一独立可执行文件仅 **~900 KB**。
 
 ## 下载与安装
 
 前往 [Releases](https://github.com/saladfinger123/KittyLaserCursor/releases/latest) 下载对应架构的安装包：
 
-- **Windows x64**：`CatCursor-2.0.0-Setup-x64.exe`（或便携版 `CatCursor-Windows-x64.zip`）
-- **Windows ARM64**：`CatCursor-2.0.0-Setup-arm64.exe`（或便携版 `CatCursor-Windows-arm64.zip`）
+- **Windows x64**：`KittyLaserCursor-2.0.1-Setup-x64.exe`（便携版：`KittyLaserCursor-Windows-x64.zip`）
+- **Windows ARM64**：`KittyLaserCursor-2.0.1-Setup-arm64.exe`（便携版：`KittyLaserCursor-Windows-arm64.zip`）
 
 ## 动画与互动特性（对标 `#play`）
 
@@ -32,11 +32,11 @@
   - 托盘右键「喵一声 (Meow!)」：张嘴露舌与小虎牙，弹出手绘风格 `MEOW!` 气泡
 - **系统托盘、开机自启与自动更新**：
   - 右键托盘猫咪图标可切换 **黑猫 / 橘猫（带 3D 曲面虎斑条纹）**、**小 (55) / 中 (78) / 大 (116)** 三档尺寸、喵一声、**开机自动启动**、**检查更新**、暂停/恢复或退出
-  - 开机自动启动读写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\CatCursor`，与安装向导中的开机自启选项实时同步，无需管理员权限
+  - 开机自动启动读写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\KittyLaserCursor`，与安装向导中的开机自启选项实时同步，无需管理员权限
   - 自动更新通过系统 WinHTTP 在后台线程异步检查 [GitHub Releases](https://github.com/saladfinger123/KittyLaserCursor/releases/latest)，按当前架构（`arm64` / `x64`）自动匹配安装包，使用 Windows CNG 校验 `SHA256SUMS.txt` 后静默升级并自动重启新版
   - 双击托盘图标快速暂停/恢复；悬停显示实时帧率
   - 独立守护子进程（`--guard`）在主进程异常退出时自动恢复系统指针，并支持 `--restore` 手动恢复
-  - 偏好文件与上游兼容，保存于 `%LOCALAPPDATA%\CatCursor\preferences.txt`
+  - 偏好文件保存于 `%LOCALAPPDATA%\KittyLaserCursor\preferences.txt`（自动兼容迁移旧版路径）
 
 ## 架构设计
 
@@ -48,7 +48,7 @@
 | `rig.blood` | Blood | 3D 骨骼解算、椭球体 SDF 场、Marching Squares 轮廓追踪、橘猫 3D 条纹、表情眼嘴、边缘高光与粒子 FX；缓冲全部复用，稳态渲染每帧 0 次堆分配 |
 | `yarn.blood` | Blood | 3D 旋转矩阵毛线球、30 条球面缠线、15 节随动尾线、壁面反弹与重力物理 |
 | `app.blood` | Blood | 60 FPS 与自适应降帧主循环、Raw Input 鼠标/滚轮处理、双 Direct2D 分层窗口合成、托盘与 `--benchmark` |
-| `prefs.blood` | Blood | `%LOCALAPPDATA%\CatCursor\preferences.txt` 读写与容错解析 |
+| `prefs.blood` | Blood | `%LOCALAPPDATA%\KittyLaserCursor\preferences.txt` 读写与容错解析 |
 | `updater.blood` | Blood | SemVer 版本解析/比较、GitHub Releases JSON 架构资产筛选、可信域名与 `SHA256SUMS.txt` 校验解析 |
 | `main.blood` | Blood | CLI 模式分发（`--restore` / `--guard` / `--benchmark` / `--check-update` / 正常托盘启动）与单实例锁 |
 | `win32.blood` | Blood | `extern service Win32` 与 Direct2D 矢量画布 FFI 声明 |
@@ -74,7 +74,7 @@
 # 交叉编译 x64 可执行文件、便携 ZIP 与安装程序
 .\tools\build.ps1 -Target windows-x64
 
-# 一键同时构建并打包 ARM64 + x64（生成 CatCursor-<ver>-Setup-arm64.exe 与 CatCursor-<ver>-Setup-x64.exe）
+# 一键同时构建并打包 ARM64 + x64（生成 KittyLaserCursor-<ver>-Setup-arm64.exe 与 KittyLaserCursor-<ver>-Setup-x64.exe）
 .\tools\build.ps1 -Target all
 ```
 
@@ -86,14 +86,14 @@ blood test
 blood lint
 
 # 10 秒实机 Direct2D 实时渲染基准测试（不修改系统指针）
-Start-Process .\dist\CatCursor.exe -ArgumentList '--benchmark' -Wait
+Start-Process .\dist\KittyLaserCursor.exe -ArgumentList '--benchmark' -Wait
 Get-Content .\benchmark.txt   # fps、最小帧间隔，以及单帧实际工作耗时 work_avg_ms / work_max_ms
 Remove-Item .\benchmark.txt
 
 # 手动恢复系统指针方案
-Start-Process .\dist\CatCursor.exe -ArgumentList '--restore' -Wait
+Start-Process .\dist\KittyLaserCursor.exe -ArgumentList '--restore' -Wait
 ```
 
 ## 许可协议
 
-遵循 [MIT License](LICENSE)，保留原项目 [SpaceX-Vision/CatCursor](https://github.com/SpaceX-Vision/CatCursor) 的版权声明与原始图标资源。
+遵循 [MIT License](LICENSE)，灵感参考自 [SpaceX-Vision/CatCursor](https://github.com/SpaceX-Vision/CatCursor) 与 [cat-cursor-xi.vercel.app/#play](https://cat-cursor-xi.vercel.app/#play)。

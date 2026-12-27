@@ -60,7 +60,7 @@ priv fn cleanup_resources(
     if win_ctx != 0 { Win32.windows_destroy(win_ctx) }
 }
 
-/// Run the full procedural Direct2D CatCursor application loop (or `--benchmark`).
+/// Run the full procedural Direct2D KittyLaserCursor application loop (or `--benchmark`).
 pub fn run_app(benchmark: bool) -> u8 needs { Win32, std.sys.Env, std.sys.Fs } {
     let win_ctx = Win32.windows_init(if benchmark { 1 } else { 0 })
     if win_ctx == 0 { return 1 }
@@ -212,7 +212,7 @@ pub fn run_app(benchmark: bool) -> u8 needs { Win32, std.sys.Env, std.sys.Fs } {
                 } else if cmd == MENU_TOGGLE_AUTOSTART {
                     let next_on = if autostart_on != 0 { 0 } else { 1 }
                     if Win32.autostart_set(next_on) == 0 {
-                        Win32.show_error_box("猫猫光标", "修改开机自动启动失败，若为全局安装请以管理员权限操作。")
+                        Win32.show_error_box("KittyLaserCursor", "修改开机自动启动失败，若为全局安装请以管理员权限操作。")
                     }
                 } else if cmd == MENU_CHECK_UPDATE {
                     if Win32.update_check_async(win_ctx, UPDATE_REPO_OWNER, UPDATE_REPO_NAME, 1) == 0 {
@@ -262,12 +262,12 @@ pub fn run_app(benchmark: bool) -> u8 needs { Win32, std.sys.Env, std.sys.Fs } {
                     if is_newer_version(rel.tag, APP_VERSION) {
                         let notes_block = if rel.notes.is_empty() { "" } else { "\n\n更新说明：\n${rel.notes}" }
                         let prompt = "发现新版本 ${rel.tag}（当前版本 v$APP_VERSION，架构 $current_arch）$notes_block\n\n是否立即下载并自动安装更新？"
-                        if Win32.ask_yes_no("猫猫光标发现更新", prompt) != 0 {
+                        if Win32.ask_yes_no("KittyLaserCursor 发现更新", prompt) != 0 {
                             let started = Win32.update_download_async(win_ctx, rel.asset_url, rel.asset_name, rel.sha256_url)
                             if started != 0 {
                                 downloading_update = true
                                 pending_release = .Some(move rel)
-                                shown_tip = "猫猫光标 · 正在下载更新..."
+                                shown_tip = "KittyLaserCursor · 正在下载更新..."
                                 let _ = Win32.tray_set_tip(win_ctx, shown_tip)
                             } else {
                                 Win32.show_error_box("自动更新", "启动下载线程失败，请稍后重试。")
@@ -337,13 +337,13 @@ pub fn run_app(benchmark: bool) -> u8 needs { Win32, std.sys.Env, std.sys.Fs } {
             // Raw input stays off while paused, so mouse motion cannot wake the process.
             let _ = Win32.set_pointer_capture(win_ctx, if paused { 0 } else { 1 })
             if paused {
-                shown_tip = "猫猫光标 · 已暂停"
+                shown_tip = "KittyLaserCursor · 已暂停"
                 let _ = Win32.laser_set(laser_handle, 0)
                 if cat_visible { Win32.layer_hide(cat_hwnd); cat_visible = false }
                 if yarn_visible { Win32.layer_hide(yarn_hwnd); yarn_visible = false }
                 Win32.timer_cancel(timer_handle)
             } else {
-                shown_tip = "猫猫光标"
+                shown_tip = "KittyLaserCursor"
                 cur_mon_handle = 0
                 dirty = true
                 frames = 0
@@ -527,7 +527,7 @@ pub fn run_app(benchmark: bool) -> u8 needs { Win32, std.sys.Env, std.sys.Fs } {
                     let fps = frames.to_f64() / (t - report)
                     frames = 0
                     report = t
-                    let tip = "猫猫光标 · ${format_fixed1(fps)} FPS"
+                    let tip = "KittyLaserCursor · ${format_fixed1(fps)} FPS"
                     if tip != shown_tip {
                         let _ = Win32.tray_set_tip(win_ctx, tip)
                         shown_tip = move tip

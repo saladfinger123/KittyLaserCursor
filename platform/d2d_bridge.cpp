@@ -1,4 +1,4 @@
-// Thin C++17 Win32 + Direct2D FFI bridge for CatCursor Blood (Windows ARM64 & x64).
+// Thin C++17 Win32 + Direct2D FFI bridge for KittyLaserCursor (Windows ARM64 & x64).
 // All 3D skeleton, animation clips, CatController physics, SDF silhouette tracing,
 // yarn ball simulation, preferences, and event-loop scheduling live in Blood.
 
@@ -632,7 +632,7 @@ void win_uninit_com(void) {
 }
 
 uint64_t win_acquire_single_instance(void) {
-    HANDLE m = CreateMutexW(nullptr, FALSE, L"Local\\CatCursor.Windows");
+    HANDLE m = CreateMutexW(nullptr, FALSE, L"Local\\KittyLaserCursor.Windows");
     if (!m) return 0;
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         CloseHandle(m);
@@ -789,7 +789,7 @@ uint64_t win_windows_init(int32_t benchmark) {
     ctx->taskbar_msg = RegisterWindowMessageW(L"TaskbarCreated");
 
     HINSTANCE inst = GetModuleHandleW(nullptr);
-    const wchar_t* cls_name = L"CatCursor.Blood.D2D.ARM64";
+    const wchar_t* cls_name = L"KittyLaserCursor.Blood.D2D";
     WNDCLASSW cls{};
     cls.lpfnWndProc = catcursor_wndproc;
     cls.hInstance = inst;
@@ -801,9 +801,9 @@ uint64_t win_windows_init(int32_t benchmark) {
     }
 
     DWORD overlay = WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOPMOST;
-    ctx->control = CreateWindowExW(WS_EX_TOOLWINDOW, cls_name, L"CatCursor", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, inst, nullptr);
-    ctx->cat_hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | overlay, cls_name, L"CatCursor", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, inst, nullptr);
-    ctx->yarn_hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | overlay, cls_name, L"CatCursor", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, inst, nullptr);
+    ctx->control = CreateWindowExW(WS_EX_TOOLWINDOW, cls_name, L"KittyLaserCursor", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, inst, nullptr);
+    ctx->cat_hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | overlay, cls_name, L"KittyLaserCursor", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, inst, nullptr);
+    ctx->yarn_hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | overlay, cls_name, L"KittyLaserCursor", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, inst, nullptr);
     if (!ctx->control || !ctx->cat_hwnd || !ctx->yarn_hwnd) {
         if (ctx->yarn_hwnd) DestroyWindow(ctx->yarn_hwnd);
         if (ctx->cat_hwnd) DestroyWindow(ctx->cat_hwnd);
@@ -837,7 +837,7 @@ uint64_t win_windows_init(int32_t benchmark) {
         ctx->tray.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         ctx->tray.uCallbackMessage = WM_APP + 1;
         ctx->tray.hIcon = ctx->tray_icon;
-        wcsncpy(ctx->tray.szTip, L"\x732B\x732B\x5149\x6807", 127);
+        wcsncpy(ctx->tray.szTip, L"KittyLaserCursor", 127);
         ctx->tray.szTip[127] = L'\0';
         if (!Shell_NotifyIconW(NIM_ADD, &ctx->tray)) {
             if (ctx->tray_icon) DestroyIcon(ctx->tray_icon);
@@ -1003,7 +1003,7 @@ int32_t win_show_context_menu(
         MF_STRING,
         3,
         is_paused
-            ? L"\x6062\x590D\x732B\x732B\x5149\x6807"
+            ? L"\x6062\x590D KittyLaserCursor"
             : L"\x6682\x505C\x5E76\x6062\x590D\x7CFB\x7EDF\x6307\x9488"
     );
     AppendMenuW(m, MF_STRING, 4, L"\x9000\x51FA");
@@ -1028,16 +1028,21 @@ int32_t win_arch_is_arm64(void) {
 namespace {
 
 constexpr wchar_t kRunRegPath[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-constexpr wchar_t kRunValueName[] = L"CatCursor";
+constexpr wchar_t kRunValueName[] = L"KittyLaserCursor";
+constexpr wchar_t kLegacyRunValueName[] = L"CatCursor";
 
-bool reg_has_autostart(HKEY root) {
+bool reg_has_named_value(HKEY root, const wchar_t* value_name) {
     HKEY key = nullptr;
     if (RegOpenKeyExW(root, kRunRegPath, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) return false;
     DWORD type = 0;
     DWORD size = 0;
-    LONG rc = RegQueryValueExW(key, kRunValueName, nullptr, &type, nullptr, &size);
+    LONG rc = RegQueryValueExW(key, value_name, nullptr, &type, nullptr, &size);
     RegCloseKey(key);
     return rc == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ) && size > sizeof(wchar_t);
+}
+
+bool reg_has_autostart(HKEY root) {
+    return reg_has_named_value(root, kRunValueName) || reg_has_named_value(root, kLegacyRunValueName);
 }
 
 std::wstring utf8_to_wstring(const uint8_t* src, size_t len) {
@@ -1067,7 +1072,7 @@ std::wstring sanitize_filename(const std::wstring& name) {
             clean.push_back(c);
         }
     }
-    if (clean.empty() || clean[0] == L'.') return L"CatCursor-Setup.exe";
+    if (clean.empty() || clean[0] == L'.') return L"KittyLaserCursor-Setup.exe";
     return clean;
 }
 
@@ -1087,7 +1092,7 @@ bool winhttp_fetch_bytes(const std::wstring& url, size_t max_bytes, std::string&
     if (uc.nScheme != INTERNET_SCHEME_HTTPS) return false;
 
     HINTERNET hSession = WinHttpOpen(
-        L"KittyLaserCursor/2.0.0",
+        L"KittyLaserCursor/2.0.1",
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
         WINHTTP_NO_PROXY_NAME,
         WINHTTP_NO_PROXY_BYPASS,
@@ -1231,7 +1236,7 @@ bool winhttp_download_installer(
     DeleteFileW(part_path.c_str());
 
     HINTERNET hSession = WinHttpOpen(
-        L"KittyLaserCursor/2.0.0",
+        L"KittyLaserCursor/2.0.1",
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
         WINHTTP_NO_PROXY_NAME,
         WINHTTP_NO_PROXY_BYPASS,
@@ -1410,6 +1415,7 @@ int32_t win_autostart_set(int32_t enabled) {
             reinterpret_cast<const BYTE*>(val.c_str()),
             static_cast<DWORD>((val.size() + 1) * sizeof(wchar_t))
         );
+        RegDeleteValueW(key, kLegacyRunValueName);
         RegCloseKey(key);
         return rc == ERROR_SUCCESS ? 1 : 0;
     }
@@ -1417,15 +1423,23 @@ int32_t win_autostart_set(int32_t enabled) {
     bool ok = true;
     HKEY hkcu = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunRegPath, 0, KEY_SET_VALUE, &hkcu) == ERROR_SUCCESS) {
-        LONG rc = RegDeleteValueW(hkcu, kRunValueName);
-        if (rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND) ok = false;
+        LONG rc1 = RegDeleteValueW(hkcu, kRunValueName);
+        LONG rc2 = RegDeleteValueW(hkcu, kLegacyRunValueName);
+        if ((rc1 != ERROR_SUCCESS && rc1 != ERROR_FILE_NOT_FOUND)
+            || (rc2 != ERROR_SUCCESS && rc2 != ERROR_FILE_NOT_FOUND)) {
+            ok = false;
+        }
         RegCloseKey(hkcu);
     }
     if (reg_has_autostart(HKEY_LOCAL_MACHINE)) {
         HKEY hklm = nullptr;
         if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, kRunRegPath, 0, KEY_SET_VALUE, &hklm) == ERROR_SUCCESS) {
-            LONG rc = RegDeleteValueW(hklm, kRunValueName);
-            if (rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND) ok = false;
+            LONG rc1 = RegDeleteValueW(hklm, kRunValueName);
+            LONG rc2 = RegDeleteValueW(hklm, kLegacyRunValueName);
+            if ((rc1 != ERROR_SUCCESS && rc1 != ERROR_FILE_NOT_FOUND)
+                || (rc2 != ERROR_SUCCESS && rc2 != ERROR_FILE_NOT_FOUND)) {
+                ok = false;
+            }
             RegCloseKey(hklm);
         } else {
             ok = false;

@@ -1,6 +1,6 @@
 namespace catcursor
 
-pub const APP_VERSION: str = "2.0.0"
+pub const APP_VERSION: str = "2.0.1"
 pub const UPDATE_REPO_OWNER: str = "saladfinger123"
 pub const UPDATE_REPO_NAME: str = "KittyLaserCursor"
 

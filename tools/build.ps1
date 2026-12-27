@@ -9,7 +9,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $dist = Join-Path $root 'dist'
-$rootExePath = Join-Path $dist 'CatCursor.exe'
+$rootExePath = Join-Path $dist 'KittyLaserCursor.exe'
 
 function Get-PackageVersion {
     param([string]$PkgFile)
@@ -208,7 +208,7 @@ try {
         $archTag = if ($t -eq 'windows-arm64') { 'arm64' } else { 'x64' }
         $archDir = Join-Path $dist $archTag
         New-Item -ItemType Directory -Force $archDir | Out-Null
-        $exePath = Join-Path $archDir 'CatCursor.exe'
+        $exePath = Join-Path $archDir 'KittyLaserCursor.exe'
 
         $llvmBin = Find-LlvmBinDir -TargetTriple $hostTarget
         $env:PATH = "$llvmBin;$origPath"
@@ -216,7 +216,7 @@ try {
         Write-Host "=== Building $t (v$version) ==="
         Write-Host "Using Clang: $env:BLOOD_CC"
 
-        $stagingExe = Join-Path $archDir 'CatCursor.staging.exe'
+        $stagingExe = Join-Path $archDir 'KittyLaserCursor.staging.exe'
         if (Test-Path $stagingExe) { Remove-Item -Force $stagingExe }
 
         blood build --target $t -o $stagingExe
@@ -246,7 +246,7 @@ try {
         }
 
         if (-not $NoZip) {
-            $zipPath = Join-Path $dist "CatCursor-Windows-$archTag.zip"
+            $zipPath = Join-Path $dist "KittyLaserCursor-Windows-$archTag.zip"
             Compress-Archive -LiteralPath $exePath, (Join-Path $root 'LICENSE'), (Join-Path $root 'README.md') -DestinationPath $zipPath -Force
             $hash = Get-FileHash -LiteralPath $zipPath -Algorithm SHA256
             Write-Host "Archive   : $zipPath"
@@ -254,7 +254,7 @@ try {
         }
 
         if ($iscc) {
-            $issFile = Join-Path $root 'tools\installer\CatCursor.iss'
+            $issFile = Join-Path $root 'tools\installer\KittyLaserCursor.iss'
             $islFile = Join-Path $root 'tools\installer\ChineseSimplified.isl'
             Ensure-Utf8Bom -FilePath $issFile
             if (Test-Path $islFile) { Ensure-Utf8Bom -FilePath $islFile }
@@ -267,7 +267,7 @@ try {
                 $issFile
             if ($LASTEXITCODE -ne 0) { throw "ISCC failed for $archTag" }
 
-            $setupPath = Join-Path $dist "CatCursor-$version-Setup-$archTag.exe"
+            $setupPath = Join-Path $dist "KittyLaserCursor-$version-Setup-$archTag.exe"
             $setupInfo = Get-Item -LiteralPath $setupPath
             $setupHash = Get-FileHash -LiteralPath $setupPath -Algorithm SHA256
             Write-Host ("Installer : {0} ({1} bytes)" -f $setupPath, $setupInfo.Length)
@@ -277,10 +277,10 @@ try {
 
     $releaseFiles = @()
     foreach ($name in @(
-        "CatCursor-$version-Setup-arm64.exe",
-        "CatCursor-$version-Setup-x64.exe",
-        "CatCursor-Windows-arm64.zip",
-        "CatCursor-Windows-x64.zip"
+        "KittyLaserCursor-$version-Setup-arm64.exe",
+        "KittyLaserCursor-$version-Setup-x64.exe",
+        "KittyLaserCursor-Windows-arm64.zip",
+        "KittyLaserCursor-Windows-x64.zip"
     )) {
         $fp = Join-Path $dist $name
         if (Test-Path -LiteralPath $fp) { $releaseFiles += $fp }
@@ -293,6 +293,12 @@ try {
         $sumsPath = Join-Path $dist 'SHA256SUMS.txt'
         [System.IO.File]::WriteAllText($sumsPath, ($sumLines -join "`n") + "`n", (New-Object System.Text.UTF8Encoding($false)))
         Write-Host "Checksums : $sumsPath"
+    }
+
+    # Remove intermediate per-arch staging folders to keep dist/ clean
+    foreach ($tmpDirName in @('arm64', 'x64')) {
+        $p = Join-Path $dist $tmpDirName
+        if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force }
     }
 } finally {
     $env:PATH = $origPath

@@ -50,8 +50,7 @@ pub fn Coat.is_orange(c: Coat) -> bool {
     c is .Orange
 }
 
-/// Format preferences in the same format as upstream CatCursor:
-/// `<coat>\n<size>\n`
+/// Format preferences as `<coat>\n<size>\n`.
 pub fn format_preferences(p: Preferences) -> str {
     let coat_name = p.coat.as_str()
     let px = p.size.pixels()
@@ -91,6 +90,15 @@ pub fn parse_preferences(text: str) -> Preferences {
 priv fn prefs_dir() -> Option<str> needs { std.sys.Env } {
     if std.sys.Env.var("LOCALAPPDATA") is .Some(base) {
         if !base.is_empty() {
+            return .Some(std.path.join(base, "KittyLaserCursor"))
+        }
+    }
+    .None
+}
+
+priv fn legacy_prefs_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(base) {
+        if !base.is_empty() {
             return .Some(std.path.join(base, "CatCursor"))
         }
     }
@@ -98,13 +106,21 @@ priv fn prefs_dir() -> Option<str> needs { std.sys.Env } {
 }
 
 pub fn load_preferences() -> Preferences needs { std.sys.Env, std.sys.Fs } {
-    let .Some(dir) = prefs_dir() else { return Preferences {} }
-    let file_path = std.path.join(dir, "preferences.txt")
-    let res: Option<str> = try std.sys.Fs.read_text(file_path)
-    match res {
-        .Some(content) => parse_preferences(content)
-        .None => Preferences {}
+    if prefs_dir() is .Some(dir) {
+        let file_path = std.path.join(dir, "preferences.txt")
+        let res: Option<str> = try std.sys.Fs.read_text(file_path)
+        if res is .Some(content) {
+            return parse_preferences(content)
+        }
     }
+    if legacy_prefs_dir() is .Some(old_dir) {
+        let old_path = std.path.join(old_dir, "preferences.txt")
+        let old_res: Option<str> = try std.sys.Fs.read_text(old_path)
+        if old_res is .Some(content) {
+            return parse_preferences(content)
+        }
+    }
+    Preferences {}
 }
 
 pub fn save_preferences(p: Preferences) -> bool needs { std.sys.Env, std.sys.Fs } {
