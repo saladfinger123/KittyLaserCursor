@@ -1,0 +1,208 @@
+namespace catcursor
+
+pub const APP_VERSION: str = "2.0.0"
+pub const UPDATE_REPO_OWNER: str = "saladfinger123"
+pub const UPDATE_REPO_NAME: str = "KittyLaserCursor"
+
+@derive(Copy, Eq, Show)
+pub struct SemVer {
+    pub major: i64 = 0
+    pub minor: i64 = 0
+    pub patch: i64 = 0
+}
+
+@derive(std.Json)
+pub struct GithubAsset {
+    pub name: str = ""
+    pub browser_download_url: str = ""
+}
+
+@derive(std.Json)
+pub struct GithubRelease {
+    pub tag_name: str = ""
+    pub html_url: str = ""
+    pub body: str = ""
+    pub draft: bool = false
+    pub prerelease: bool = false
+    pub assets: Vec<GithubAsset> = []
+}
+
+pub struct ReleaseInfo {
+    pub tag: str = ""
+    pub html_url: str = ""
+    pub asset_name: str = ""
+    pub asset_url: str = ""
+    pub sha256_url: str = ""
+    pub notes: str = ""
+}
+
+/// Convert ASCII uppercase letters to lowercase.
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Parse a semantic version string such as `v2.1.0`, `2.1.0`, or `v2.1.0-rc.1`.
+pub fn parse_semver(raw: str) -> Option<SemVer> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let start: u64 = if s.starts_with("v") || s.starts_with("V") { 1 } else { 0 }
+    if start >= s.len() { return .None }
+
+    // Stop before `-prerelease` or `+build`.
+    let end = s.len()
+    for i in start..s.len() {
+        let b = s.byte(i)
+        if b == 45u8 || b == 43u8 {
+            end = i
+            break
+        }
+    }
+    if end <= start { return .None }
+    let core = s[start..end].clone()
+    let parts = core.split(".")
+    if parts.len() < 2 || parts.len() > 3 { return .None }
+
+    let maj: Option<i64> = try std.num.parse_i64(parts[0])
+    let min: Option<i64> = try std.num.parse_i64(parts[1])
+    let pat: Option<i64> = if parts.len() == 3 {
+        try std.num.parse_i64(parts[2])
+    } else {
+        .Some(0)
+    }
+    if maj is .Some(a) && min is .Some(b) && pat is .Some(c) {
+        if a >= 0 && b >= 0 && c >= 0 {
+            return .Some(SemVer { major: a, minor: b, patch: c })
+        }
+    }
+    .None
+}
+
+/// Return true if `remote` is strictly newer than `current`.
+pub fn is_newer_version(remote: str, current: str) -> bool {
+    let .Some(r) = parse_semver(remote) else { return false }
+    let .Some(c) = parse_semver(current) else { return false }
+    if r.major != c.major { return r.major > c.major }
+    if r.minor != c.minor { return r.minor > c.minor }
+    r.patch > c.patch
+}
+
+/// Only allow HTTPS download URLs hosted on GitHub release domains.
+pub fn is_trusted_github_url(url: str) -> bool {
+    url.starts_with("https://github.com/")
+        || url.starts_with("https://objects.githubusercontent.com/")
+        || url.starts_with("https://release-assets.githubusercontent.com/")
+}
+
+priv fn truncate_notes(body: str, max_bytes: u64) -> str {
+    let trimmed = body.trim()
+    if trimmed.len() <= max_bytes {
+        return trimmed
+    }
+    let cut = trimmed.floor_char_boundary(max_bytes)
+    let prefix = trimmed[0..cut].trim()
+    "$prefix..."
+}
+
+priv fn asset_matches_arch(lower_name: str, lower_arch: str) -> i32 {
+    if !lower_name.ends_with(".exe") { return 0 }
+    if lower_name.contains("setup-$lower_arch.exe") || lower_name.contains("setup_$lower_arch.exe") {
+        return 3
+    }
+    if lower_name.contains("setup") && lower_name.contains(lower_arch) {
+        return 2
+    }
+    if lower_name.contains(lower_arch) {
+        return 1
+    }
+    0
+}
+
+/// Parse a GitHub `/releases/latest` JSON payload and select the installer asset for `arch` (`arm64` or `x64`).
+pub fn parse_github_release(json_text: str, arch: str) -> Option<ReleaseInfo> {
+    let decoded: Option<GithubRelease> = try std.json.decode<GithubRelease>(json_text)
+    let .Some(rel) = decoded else { return .None }
+    if rel.draft || rel.prerelease || rel.tag_name.is_empty() {
+        return .None
+    }
+
+    let lower_arch = ascii_lower(arch)
+    let best_score: i32 = 0
+    let best_name = ""
+    let best_url = ""
+    let sha_url = ""
+
+    for i in 0u64..rel.assets.len() {
+        let lower_name = ascii_lower(rel.assets[i].name)
+        if (lower_name == "sha256sums.txt" || lower_name == "sha256sums")
+            && is_trusted_github_url(rel.assets[i].browser_download_url) {
+            sha_url = rel.assets[i].browser_download_url.clone()
+        }
+        let sc = asset_matches_arch(lower_name, lower_arch)
+        if sc > best_score && is_trusted_github_url(rel.assets[i].browser_download_url) {
+            best_score = sc
+            best_name = rel.assets[i].name.clone()
+            best_url = rel.assets[i].browser_download_url.clone()
+        }
+    }
+
+    if best_score == 0 { return .None }
+    let html = if is_trusted_github_url(rel.html_url) {
+        rel.html_url.clone()
+    } else {
+        "https://github.com/$UPDATE_REPO_OWNER/$UPDATE_REPO_NAME/releases/latest"
+    }
+    .Some(ReleaseInfo {
+        tag: rel.tag_name.clone(),
+        html_url: move html,
+        asset_name: move best_name,
+        asset_url: move best_url,
+        sha256_url: move sha_url,
+        notes: truncate_notes(rel.body, 220)
+    })
+}
+
+priv fn is_hex64(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0u64..64 {
+        let b = s.byte(i)
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 70u8)
+            || (b >= 97u8 && b <= 102u8)
+        if !ok { return false }
+    }
+    true
+}
+
+/// Find the 64-char hex SHA-256 checksum for `asset_name` in a standard `SHA256SUMS.txt` file.
+pub fn find_expected_sha256(sums_text: str, asset_name: str) -> Option<str> {
+    let want = ascii_lower(asset_name.trim())
+    if want.is_empty() { return .None }
+    let lines = sums_text.lines()
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let parts = line.split(" ")
+        if parts.len() < 2 { continue }
+        let hash = parts[0].trim()
+        if !is_hex64(hash) { continue }
+        let file_part = parts[parts.len() - 1].trim()
+        let cleaned = if file_part.starts_with("*") {
+            file_part[1..file_part.len()].clone()
+        } else {
+            file_part.clone()
+        }
+        if ascii_lower(cleaned) == want {
+            return .Some(ascii_lower(hash))
+        }
+    }
+    .None
+}

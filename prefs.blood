@@ -1,0 +1,120 @@
+namespace catcursor
+
+@derive(Copy, Eq, Show)
+pub enum Coat {
+    Black
+    Orange
+}
+
+@derive(Copy, Eq, Show)
+pub enum CatSize {
+    Small
+    Medium
+    Large
+}
+
+@derive(Copy, Eq)
+pub struct Preferences {
+    pub coat: Coat = .Black
+    pub size: CatSize = .Medium
+}
+
+pub fn CatSize.pixels(s: CatSize) -> i32 {
+    match s {
+        .Small => 55
+        .Medium => 78
+        .Large => 116
+    }
+}
+
+pub fn CatSize.from_pixels(px: i32) -> Option<CatSize> {
+    if px == 55 {
+        .Some(.Small)
+    } else if px == 78 {
+        .Some(.Medium)
+    } else if px == 116 {
+        .Some(.Large)
+    } else {
+        .None
+    }
+}
+
+pub fn Coat.as_str(c: Coat) -> str {
+    match c {
+        .Black => "black"
+        .Orange => "orange"
+    }
+}
+
+pub fn Coat.is_orange(c: Coat) -> bool {
+    c is .Orange
+}
+
+/// Format preferences in the same format as upstream CatCursor:
+/// `<coat>\n<size>\n`
+pub fn format_preferences(p: Preferences) -> str {
+    let coat_name = p.coat.as_str()
+    let px = p.size.pixels()
+    "$coat_name\n$px\n"
+}
+
+/// Parse preferences text; invalid or missing fields fall back to defaults.
+pub fn parse_preferences(text: str) -> Preferences {
+    let coat: Coat = .Black
+    let size: CatSize = .Medium
+    let lines = text.lines()
+    let non_empty: Vec<str> = []
+    for line in lines {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() {
+            non_empty.push(move trimmed)
+        }
+    }
+    if non_empty.len() >= 1 {
+        if non_empty[0] == "orange" {
+            coat = .Orange
+        } else {
+            coat = .Black
+        }
+    }
+    if non_empty.len() >= 2 {
+        let parsed: Option<i64> = try std.num.parse_i64(non_empty[1])
+        if parsed is .Some(v) {
+            if CatSize.from_pixels(v.to_i32()) is .Some(sz) {
+                size = sz
+            }
+        }
+    }
+    Preferences { coat, size }
+}
+
+priv fn prefs_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(base) {
+        if !base.is_empty() {
+            return .Some(std.path.join(base, "CatCursor"))
+        }
+    }
+    .None
+}
+
+pub fn load_preferences() -> Preferences needs { std.sys.Env, std.sys.Fs } {
+    let .Some(dir) = prefs_dir() else { return Preferences {} }
+    let file_path = std.path.join(dir, "preferences.txt")
+    let res: Option<str> = try std.sys.Fs.read_text(file_path)
+    match res {
+        .Some(content) => parse_preferences(content)
+        .None => Preferences {}
+    }
+}
+
+pub fn save_preferences(p: Preferences) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let .Some(dir) = prefs_dir() else { return false }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        let file_path = std.path.join(dir, "preferences.txt")
+        std.sys.write_text(file_path, format_preferences(p))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}

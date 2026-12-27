@@ -1,0 +1,2254 @@
+namespace catcursor
+
+const REST_HEADING: f64 = -std.f64.PI / 4.0
+const ELEV_POW: f64 = 0.543_861_736_142_255_8
+
+// CatController tuning constants (adapted from cat-cursor-xi.vercel.app/#play
+// with finite-acceleration lag-and-chase cursor tracking).
+const TUNE_TOW: f64 = 0.125
+const TUNE_GRAB_TOW: f64 = 0.045
+const TUNE_GRAB_TOW_MAX: f64 = 32.0
+const TUNE_CHASE_BASE: f64 = 280.0
+const TUNE_CHASE_GAIN: f64 = 1.45
+const TUNE_CHASE_MAX: f64 = 1500.0
+const TUNE_CHASE_ACCEL: f64 = 1650.0
+const TUNE_CHASE_DECEL: f64 = 3200.0
+const TUNE_BACK: f64 = 200.0
+const TUNE_BACK_LAG: f64 = 0.06
+const TUNE_LEAD_LO: f64 = 0.02
+const TUNE_LEAD_HI: f64 = 0.05
+const TUNE_LOOK: f64 = 0.12
+const TUNE_TURN: f64 = 15.0
+const TUNE_TURN_MAX: f64 = 12.5
+const TUNE_JUMP_PX: f64 = 150.0
+const TUNE_WALK_ON: f64 = 20.0
+const TUNE_WALK_OFF: f64 = 9.0
+const TUNE_RUN_ON: f64 = 185.0
+const TUNE_RUN_OFF: f64 = 130.0
+const TUNE_WALK_RATE: f64 = 3.5
+const TUNE_RUN_RATE: f64 = 4.6
+const TUNE_STRETCH_LO: f64 = 1.32
+const TUNE_STRETCH_HI: f64 = 1.8
+const TUNE_EASE_WALK: f64 = 2.4
+const TUNE_EASE_RUN: f64 = 2.9
+const TUNE_STEP_AT: f64 = 9.0
+const TUNE_STEP_MAX: f64 = 17.0
+const TUNE_SETTLE_AT: f64 = 2.2
+const TUNE_SIT_AFTER: f64 = 1.0
+const TUNE_SLEEP_AFTER: f64 = 2.2
+const TUNE_FACE_AFTER: f64 = 0.5
+const TUNE_WAKE_PX: f64 = 5.0
+const TUNE_RUN_WAKE_PX: f64 = 26.0
+const TUNE_FAST_WAKE: f64 = 0.26
+const TUNE_STRAIGHT: f64 = 1.27
+const TUNE_COOLDOWN: f64 = 1.2
+const TUNE_QUIET: f64 = 0.35
+const TUNE_ROLL_RATE_LO: f64 = 1.15
+const TUNE_ROLL_RATE_HI: f64 = 3.0
+const TUNE_ROLL_PX_LO: f64 = 250.0
+const TUNE_ROLL_PX_HI: f64 = 4500.0
+const TUNE_ROLL_QUIET: f64 = 0.16
+const TUNE_ROLL_FINISH: f64 = 3.3
+const TUNE_ROLL_UP: f64 = 0.9
+
+@derive(Copy, Eq, Show)
+pub enum PawSide {
+    Left
+    Right
+    Both
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShakeKind {
+    None
+    Soft
+    Hard
+}
+
+pub struct Stroke {
+    pub len: f64
+    pub dur: f64
+    pub path: f64
+    pub ux: f64
+    pub uy: f64
+    pub t0: f64
+    pub t: f64
+    pub mx: f64
+    pub my: f64
+}
+
+@derive(Copy)
+pub struct ShakeReading {
+    pub kind: ShakeKind = .None
+    pub n: u64 = 0
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub len: f64 = 0.0
+}
+
+/// Exact gesture detector distinguishing hard shake (`spinFall`) vs gentle petting (`purr360`).
+pub struct ShakeDetector {
+    pub strokes: Vec<Stroke>
+    pub has_last: bool = false
+    pub last_x: f64 = 0.0
+    pub last_y: f64 = 0.0
+    pub last_t: f64 = 0.0
+    pub cur_px: f64 = 0.0
+    pub cur_py: f64 = 0.0
+    pub cur_pt: f64 = 0.0
+    pub cur_ex: f64 = 0.0
+    pub cur_ey: f64 = 0.0
+    pub cur_et: f64 = 0.0
+    pub cur_path: f64 = 0.0
+    pub cur_path_e: f64 = 0.0
+}
+
+pub fn ShakeDetector.new() -> ShakeDetector {
+    ShakeDetector { strokes: [] }
+}
+
+pub fn ShakeDetector.reset(mut s: ShakeDetector) {
+    s.strokes.clear()
+    s.has_last = false
+}
+
+pub fn ShakeDetector.add(mut s: ShakeDetector, x: f64, y: f64, t_ms: f64) -> bool {
+    if !s.has_last {
+        s.has_last = true
+        s.last_x = x
+        s.last_y = y
+        s.last_t = t_ms
+        s.cur_px = x
+        s.cur_py = y
+        s.cur_pt = t_ms
+        s.cur_ex = x
+        s.cur_ey = y
+        s.cur_et = t_ms
+        s.cur_path = 0.0
+        s.cur_path_e = 0.0
+        return false
+    }
+    let step = std.f64.hypot(x - s.last_x, y - s.last_y)
+    if step < 2.5 {
+        if std.f64.hypot(s.cur_ex - s.cur_px, s.cur_ey - s.cur_py) < 4.0 {
+            s.cur_pt = t_ms
+        }
+        return false
+    }
+    s.last_x = x
+    s.last_y = y
+    s.last_t = t_ms
+    s.cur_path += step
+    let dx = s.cur_ex - s.cur_px
+    let dy = s.cur_ey - s.cur_py
+    let span = std.f64.hypot(dx, dy)
+    if span < 4.0 {
+        s.cur_ex = x
+        s.cur_ey = y
+        s.cur_et = t_ms
+        s.cur_path_e = s.cur_path
+        return false
+    }
+    let proj = ((x - s.cur_ex) * dx + (y - s.cur_ey) * dy) / span
+    if proj >= 0.0 {
+        s.cur_ex = x
+        s.cur_ey = y
+        s.cur_et = t_ms
+        s.cur_path_e = s.cur_path
+        return false
+    }
+    if -proj < std.f64.max(5.0, 0.1 * span) {
+        return false
+    }
+    let stroke = Stroke {
+        len: span
+        dur: std.f64.max(0.004, (s.cur_et - s.cur_pt) / 1000.0)
+        path: s.cur_path_e
+        ux: dx / span
+        uy: dy / span
+        t0: s.cur_pt
+        t: s.cur_et
+        mx: (s.cur_ex + s.cur_px) * 0.5
+        my: (s.cur_ey + s.cur_py) * 0.5
+    }
+    s.strokes.push(stroke)
+    if s.strokes.len() > 24 {
+        s.strokes.drop_front(1)
+    }
+    let d_new = std.f64.hypot(x - s.cur_ex, y - s.cur_ey)
+    s.cur_px = s.cur_ex
+    s.cur_py = s.cur_ey
+    s.cur_pt = s.cur_et
+    s.cur_ex = x
+    s.cur_ey = y
+    s.cur_et = t_ms
+    s.cur_path = d_new
+    s.cur_path_e = d_new
+    true
+}
+
+priv fn stroke_chain(s: ShakeDetector, min_len: f64, max_dur: f64) -> Vec<Stroke> {
+    let out: Vec<Stroke> = []
+    if s.strokes.is_empty() { return out }
+    let idx = s.strokes.len()
+    while idx > 0 {
+        idx -= 1
+        let st = s.strokes[idx].clone()
+        let max_ratio = TUNE_STRAIGHT + (if st.len < 32.0 { 4.5 } else { 1.5 }) / st.len
+        if st.len < min_len || st.dur > max_dur || st.path / st.len > max_ratio {
+            break
+        }
+        if !out.is_empty() {
+            let prev = out[out.len() - 1]
+            if st.ux * prev.ux + st.uy * prev.uy > -0.78 || prev.t0 - st.t > 60.0 {
+                break
+            }
+        }
+        out.push(st)
+    }
+    out
+}
+
+priv fn strokes_evenness(xs: [Stroke], count: u64) -> f64 {
+    let lo = xs[0].len
+    let hi = xs[0].len
+    for i in 1..count {
+        lo = std.f64.min(lo, xs[i].len)
+        hi = std.f64.max(hi, xs[i].len)
+    }
+    if hi > 0.0 { lo / hi } else { 0.0 }
+}
+
+pub fn ShakeDetector.read(s: ShakeDetector, t_ms: f64) -> ShakeReading {
+    let chain = stroke_chain(s, 7.0, 0.6)
+    if chain.is_empty() || t_ms - chain[0].t >= 420.0 {
+        return ShakeReading {}
+    }
+    let avg_n: u64 = if chain.len() < 2 { chain.len() } else { 2 }
+    let cx: f64 = 0.0
+    let cy: f64 = 0.0
+    let max_len: f64 = 0.0
+    for i in 0..avg_n {
+        cx += chain[i].mx / avg_n.to_f64()
+        cy += chain[i].my / avg_n.to_f64()
+        max_len = std.f64.max(max_len, chain[i].len)
+    }
+
+    // Hard shake check: >= 4 fast, long strokes -> spinFall.
+    if chain.len() >= 4 {
+        let sum_len: f64 = 0.0
+        let sum_dur: f64 = 0.0
+        let all_fast = true
+        for i in 0u64..4 {
+            sum_len += chain[i].len
+            sum_dur += chain[i].dur
+            if chain[i].len / chain[i].dur < 420.0 {
+                all_fast = false
+            }
+        }
+        let even = strokes_evenness(chain.view_of(), 4)
+        if sum_dur <= 1.0 && sum_len / 4.0 >= 55.0 && sum_len / sum_dur >= 1100.0 && all_fast && even >= 0.25 {
+            return ShakeReading { kind: .Hard, n: chain.len(), x: cx, y: cy, len: max_len }
+        }
+    }
+
+    // Soft petting check: >= 3 gentle rhythmic strokes -> purr360.
+    let soft: Vec<Stroke> = []
+    let contiguous = true
+    for i in 0..chain.len() {
+        let st = chain[i].clone()
+        let ok = t_ms - st.t0 < 2600.0 && st.len <= 200.0 && st.dur >= 0.06
+        if ok {
+            if !contiguous { break }
+            soft.push(st)
+        } else {
+            contiguous = false
+        }
+    }
+    if soft.len() >= 3 && soft.len() == chain.len() {
+        let sum_len: f64 = 0.0
+        let sum_dur: f64 = 0.0
+        for i in 0..soft.len() {
+            sum_len += soft[i].len
+            sum_dur += soft[i].dur
+        }
+        let n_f = soft.len().to_f64()
+        let recent_speed = (soft[0].len + soft[1].len) / (soft[0].dur + soft[1].dur)
+        let older_len: f64 = 0.0
+        let older_dur: f64 = 0.0
+        for i in 2..soft.len() {
+            older_len += soft[i].len
+            older_dur += soft[i].dur
+        }
+        let older_speed = if older_dur > 0.0 { older_len / older_dur } else { 0.0 }
+        let cur_dur = std.f64.max(0.03, (s.cur_et - s.cur_pt) / 1000.0)
+        let cur_len = std.f64.hypot(s.cur_ex - s.cur_px, s.cur_ey - s.cur_py)
+        let growing = (older_speed > 0.0 && recent_speed > 1.5 * older_speed)
+            || (cur_len > 0.6 * soft[0].len && cur_len / cur_dur > 1.5 * 1.25 * sum_len / sum_dur)
+        let drift = std.f64.hypot(soft[0].mx - soft[2].mx, soft[0].my - soft[2].my)
+        let span_s = (t_ms - soft[soft.len() - 1].t0) / 1000.0
+        let even = strokes_evenness(soft.view_of(), 3)
+        let avg_speed = sum_len / sum_dur
+        if span_s >= 0.45 && sum_dur / n_f <= 0.36 && avg_speed >= 40.0 && avg_speed < 1100.0
+            && recent_speed < 1100.0 && even >= 0.3 && drift < 1.1 * sum_len / n_f && !growing {
+            return ShakeReading { kind: .Soft, n: chain.len(), x: cx, y: cy, len: max_len }
+        }
+    }
+    ShakeReading { kind: .None, n: chain.len(), x: cx, y: cy, len: max_len }
+}
+
+@derive(Copy)
+pub struct PtrSample {
+    pub x: f64
+    pub y: f64
+    pub t: f64
+}
+
+pub struct GaitFacts {
+    pub stride: f64
+    pub mid_fl: f64
+    pub mid_fr: f64
+    pub mid_bl: f64
+    pub mid_br: f64
+    pub air: Vec<f64>
+}
+
+pub struct ControllerFacts {
+    pub sit_at: f64
+    pub rise_at: f64
+    pub walk: GaitFacts
+    pub run: GaitFacts
+    pub reach: f64
+    pub spin_rate: f64
+    pub spin0: f64
+}
+
+priv fn build_gait_facts(is_run: bool) -> GaitFacts {
+    let stride = if is_run { RUN_STRIDE } else { WALK_STRIDE }
+    let fl0 = 1e9
+    let fl1 = -1e9
+    let fr0 = 1e9
+    let fr1 = -1e9
+    let bl0 = 1e9
+    let bl1 = -1e9
+    let br0 = 1e9
+    let br1 = -1e9
+    let airborne: Vec<bool> = Vec.with_capacity(72)
+    for i in 0u64..72 {
+        let p = if is_run { clip_run(i.to_f64() / 72.0) } else { clip_walk(i.to_f64() / 72.0) }
+        let min_y = std.f64.min(std.f64.min(p.leg_fl.y, p.leg_fr.y), std.f64.min(p.leg_bl.y, p.leg_br.y))
+        fl0 = std.f64.min(fl0, p.leg_fl.z)
+        fl1 = std.f64.max(fl1, p.leg_fl.z)
+        fr0 = std.f64.min(fr0, p.leg_fr.z)
+        fr1 = std.f64.max(fr1, p.leg_fr.z)
+        bl0 = std.f64.min(bl0, p.leg_bl.z)
+        bl1 = std.f64.max(bl1, p.leg_bl.z)
+        br0 = std.f64.min(br0, p.leg_br.z)
+        br1 = std.f64.max(br1, p.leg_br.z)
+        airborne.push(min_y > 0.4)
+    }
+    let air: Vec<f64> = Vec.with_capacity(72)
+    for i in 0u64..72 {
+        if !airborne[i] {
+            air.push(-1.0)
+        } else {
+            let b: u64 = 0
+            while b < 72 && airborne[(i + 72 - b - 1) % 72] { b += 1 }
+            let f: u64 = 0
+            while f < 72 && airborne[(i + f + 1) % 72] { f += 1 }
+            air.push((b.to_f64() + 0.5) / (b + f + 1).to_f64())
+        }
+    }
+    GaitFacts {
+        stride: stride
+        mid_fl: (fl0 + fl1) * 0.5
+        mid_fr: (fr0 + fr1) * 0.5
+        mid_bl: (bl0 + bl1) * 0.5
+        mid_br: (br0 + br1) * 0.5
+        air: move air
+    }
+}
+
+priv fn build_controller_facts(bank: ClipBank) -> ControllerFacts {
+    let sit0 = clip_sit(0.0)
+    let sit_at: f64 = 0.0
+    let best_d: f64 = 1e9
+    for i in 0u64..81 {
+        let u = mix(0.0, 0.6, i.to_f64() / 80.0)
+        let p = bank.eval(.LieDown, u, REST_HEADING)
+        let d = (p.pelvis.x - sit0.pelvis.x) * (p.pelvis.x - sit0.pelvis.x)
+            + (p.pelvis.y - sit0.pelvis.y) * (p.pelvis.y - sit0.pelvis.y)
+            + (p.pelvis.z - sit0.pelvis.z) * (p.pelvis.z - sit0.pelvis.z)
+            + (p.chest.x - sit0.chest.x) * (p.chest.x - sit0.chest.x)
+            + (p.chest.y - sit0.chest.y) * (p.chest.y - sit0.chest.y)
+            + (p.chest.z - sit0.chest.z) * (p.chest.z - sit0.chest.z)
+            + (p.head.x - sit0.head.x) * (p.head.x - sit0.head.x)
+            + (p.head.y - sit0.head.y) * (p.head.y - sit0.head.y)
+            + (p.head.z - sit0.head.z) * (p.head.z - sit0.head.z)
+        if d < best_d {
+            best_d = d
+            sit_at = u
+        }
+    }
+    let idle0 = clip_idle(0.0)
+    let rise_at: f64 = 0.35
+    for i in 0u64..101 {
+        let u = i.to_f64() / 100.0
+        let p = bank.eval(.Wake, u, REST_HEADING)
+        if p.pelvis.y > 0.8 * idle0.pelvis.y {
+            rise_at = u
+            break
+        }
+    }
+    let load0 = clip_loading(0.0)
+    let load1 = clip_loading(0.02)
+    let spin_rate = frac(load1.spinner.phase - load0.spinner.phase + 1.0) / 0.02 / ClipId.Loading.duration()
+    ControllerFacts {
+        sit_at: sit_at
+        rise_at: rise_at
+        walk: build_gait_facts(false)
+        run: build_gait_facts(true)
+        reach: PAW_REACH_Z + 1.8
+        spin_rate: spin_rate
+        spin0: load0.spinner.phase
+    }
+}
+
+pub struct FootState {
+    pub init: bool = false
+    pub x: f64 = 0.0
+    pub z: f64 = 0.0
+    pub y: f64 = 0.0
+    pub bx: f64 = 0.0
+    pub bz: f64 = 0.0
+    pub by: f64 = 0.0
+    pub rx: f64 = 0.0
+    pub rz: f64 = 0.0
+    pub h: f64 = 0.0
+    pub curl: f64 = 0.0
+    pub down: bool = true
+    pub stepping: bool = false
+    pub step_u: f64 = 0.0
+    pub step_dur: f64 = 0.14
+    pub step_x: f64 = 0.0
+    pub step_z: f64 = 0.0
+    pub step_tx: f64 = 0.0
+    pub step_tz: f64 = 0.0
+    pub has_step_t: bool = false
+    pub step_h: f64 = 4.0
+}
+
+pub struct CatUpdate {
+    pub pose: Pose
+    pub x: f64
+    pub y: f64
+    pub scale: f64
+    pub hotspot_x: f64
+    pub hotspot_y: f64
+    pub has_grip: bool
+    pub grip_x: f64
+    pub grip_y: f64
+    pub grip_g: f64
+    pub grip_on: bool
+    pub active_clip: ClipId
+    pub is_sleeping: bool
+    pub is_sitting: bool
+    pub is_lying: bool
+}
+
+/// Full real-time procedural cat controller matching `CatController` on cat-cursor-xi.vercel.app/#play.
+pub struct CatController {
+    pub bank: ClipBank
+    pub facts: ControllerFacts
+    pub scale: f64
+    pub bound_w: f64
+    pub bound_h: f64
+    pub origin_x: f64
+    pub origin_y: f64
+
+    // Pointer & shake
+    pub ptr_x: f64
+    pub ptr_y: f64
+    pub ptr_t: f64
+    pub ptr_seen: bool
+    pub hist: Vec<PtrSample>
+    pub shake: ShakeDetector
+    pub now_ms: f64
+    pub hold_w: f64
+    pub hold_x: f64
+    pub hold_z: f64
+    pub last_shake: ShakeReading
+    pub shake_armed: bool
+    pub shake_seen_ms: f64
+    pub hard_cd_ms: f64
+    pub soft_cd_ms: f64
+    pub soft_locked: bool
+    pub pending_shake: Option<ClipId>
+
+    // Root body kinematics
+    pub root_x: f64
+    pub root_z: f64
+    pub vel_x: f64
+    pub vel_z: f64
+    pub yaw: f64
+    pub yaw_vel: f64
+    pub turn_dir: f64
+    pub desired_yaw: f64
+    pub prev_target_x: f64
+    pub prev_target_z: f64
+
+    // Chase / dash / backing / turn-to-face
+    pub dash_active: bool
+    pub chase_speed: f64
+    pub back_accum: f64
+    pub fleeing: bool
+    pub dodge_side: f64
+    pub face_active: bool
+    pub face_to: f64
+    pub face_w: f64
+
+    // Gait & main clip state
+    pub smooth_speed: f64
+    pub gait: ClipId
+    pub gait_phase: f64
+    pub idle_phase: f64
+    pub walk_off_t: f64
+    pub run_on_t: f64
+    pub run_overspeed: f64
+    pub air_lift: f64
+    pub hop_wake: f64
+    pub quiet_s: f64
+    pub quiet_ref_x: f64
+    pub quiet_ref_y: f64
+    pub quiet_tol: f64
+
+    pub clip: ClipId
+    pub clip_t: f64
+    pub clip_full_wake: bool
+    pub purr_hx: f64
+    pub purr_hz: f64
+    pub purr_len: f64
+    pub purr_far: f64
+    pub roll_v: f64
+    pub roll_sum: f64
+
+    // Scroll roll accumulator
+    pub roll_d: f64
+    pub roll_dir: f64
+    pub roll_rate: f64
+    pub roll_until_ms: f64
+
+    // Paw swat overlay
+    pub paw_active: bool
+    pub paw_side: PawSide
+    pub paw_t: f64
+    pub paw_hit: bool
+    pub paw_chained: bool
+    pub paw_hx: f64
+    pub paw_hz: f64
+    pub paw_mv: f64
+    pub paw_has_mv: bool
+    pub paw_queue: Vec<PawSide>
+    pub deferred_paws: Vec<PawSide>
+
+    // Grab / yarn stretch overlay
+    pub grab_active: bool
+    pub grab_on: bool
+    pub grab_g: f64
+    pub grab_h: f64
+    pub grab_dy: f64
+    pub grab_off: f64
+    pub grab_t: f64
+    pub grab_x: f64
+    pub grab_z: f64
+
+    // Meow overlay
+    pub meow_active: bool
+    pub meow_t: f64
+    pub meow_clock: f64
+    pub meow_loud: f64
+    pub meow_to: f64
+
+    // Quintic Hermite 66-channel pose cross-fader
+    pub blend_active: bool
+    pub blend_dur: f64
+    pub blend_t: f64
+    pub blend_fresh: bool
+    pub prev_dt: f64
+    pub q_cur: Vec<f64>
+    pub q_prev: Vec<f64>
+    pub q_tmp: Vec<f64>
+    pub q_diff: Vec<f64>
+    pub q_vel: Vec<f64>
+    pub fx_phase: f64
+    pub dizzy_phase: f64
+
+    // Secondary inertia springs & gaze
+    pub sp_vx: f64
+    pub sp_vz: f64
+    pub sp_tx: f64
+    pub sp_tz: f64
+    pub sp_ax: f64
+    pub sp_az: f64
+    pub tail_swish_x: f64
+    pub tail_swish_v: f64
+    pub gaze_yaw: f64
+    pub gaze_ex: f64
+    pub gaze_ey: f64
+    pub gaze_w: f64
+
+    // 4-leg foot-locking IK
+    pub foot_fl: FootState
+    pub foot_fr: FootState
+    pub foot_bl: FootState
+    pub foot_br: FootState
+}
+
+priv fn soft_tanh(v: f64, limit: f64) -> f64 {
+    limit * std.f64.tanh(v / limit)
+}
+
+priv fn sign_f64(v: f64) -> f64 {
+    if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 }
+}
+
+priv fn is_rest_clip(c: ClipId) -> bool {
+    c is .Sit | .LieDown | .Sleep
+}
+
+priv fn is_trick_clip(c: ClipId) -> bool {
+    c is .SpinFall | .Purr360
+}
+
+priv fn paw_clip_id(side: PawSide) -> ClipId {
+    match side {
+        .Left => .PawLeft
+        .Right => .PawRight
+        .Both => .PawBoth
+    }
+}
+
+pub fn CatController.new(x: f64, y: f64, scale: f64) -> CatController {
+    let bank = ClipBank.new()
+    let facts = build_controller_facts(bank)
+    let s = if scale > 0.0 { scale } else { 1.0 }
+    let wx = x / s
+    let wz = y / (s * SIN_ELEV)
+    let rx = wx - facts.reach * std.f64.sin(REST_HEADING)
+    let rz = wz - facts.reach * std.f64.cos(REST_HEADING)
+
+    let q_cur = Vec.filled<f64>(CHANNEL_COUNT, 0.0)
+    let q_prev = Vec.filled<f64>(CHANNEL_COUNT, 0.0)
+    let idle0 = clip_idle(0.0)
+    idle0.pack(mut q_cur.view_of_mut())
+    idle0.pack(mut q_prev.view_of_mut())
+
+    CatController {
+        bank: move bank
+        facts: move facts
+        scale: s
+        bound_w: 1920.0
+        bound_h: 1080.0
+        origin_x: 0.0
+        origin_y: 0.0
+        ptr_x: x
+        ptr_y: y
+        ptr_t: -1e9
+        ptr_seen: false
+        hist: []
+        shake: ShakeDetector.new()
+        now_ms: 0.0
+        hold_w: 0.0
+        hold_x: 0.0
+        hold_z: 0.0
+        last_shake: ShakeReading {}
+        shake_armed: true
+        shake_seen_ms: -1e9
+        hard_cd_ms: -1e9
+        soft_cd_ms: -1e9
+        soft_locked: false
+        pending_shake: .None
+        root_x: rx
+        root_z: rz
+        vel_x: 0.0
+        vel_z: 0.0
+        yaw: REST_HEADING
+        yaw_vel: 0.0
+        turn_dir: 0.0
+        desired_yaw: REST_HEADING
+        prev_target_x: wx
+        prev_target_z: wz
+        dash_active: false
+        chase_speed: 0.0
+        back_accum: 0.0
+        fleeing: false
+        dodge_side: 0.0
+        face_active: false
+        face_to: REST_HEADING
+        face_w: 2.0
+        smooth_speed: 0.0
+        gait: .Idle
+        gait_phase: 0.0
+        idle_phase: 0.0
+        walk_off_t: 0.0
+        run_on_t: 0.0
+        run_overspeed: 0.0
+        air_lift: 0.0
+        hop_wake: 0.0
+        quiet_s: 0.0
+        quiet_ref_x: x
+        quiet_ref_y: y
+        quiet_tol: 0.0
+        clip: .Idle
+        clip_t: 0.0
+        clip_full_wake: true
+        purr_hx: 0.0
+        purr_hz: 0.0
+        purr_len: 40.0
+        purr_far: 0.0
+        roll_v: 0.0
+        roll_sum: 0.0
+        roll_d: 0.0
+        roll_dir: 1.0
+        roll_rate: 0.0
+        roll_until_ms: -1e9
+        paw_active: false
+        paw_side: .Left
+        paw_t: 0.0
+        paw_hit: false
+        paw_chained: false
+        paw_hx: 0.0
+        paw_hz: 0.0
+        paw_mv: 0.0
+        paw_has_mv: false
+        paw_queue: []
+        deferred_paws: []
+        grab_active: false
+        grab_on: false
+        grab_g: 0.0
+        grab_h: 0.0
+        grab_dy: 0.0
+        grab_off: 0.0
+        grab_t: 0.0
+        grab_x: 0.0
+        grab_z: 0.0
+        meow_active: false
+        meow_t: 0.0
+        meow_clock: 0.0
+        meow_loud: 1.0
+        meow_to: 1.0
+        blend_active: false
+        blend_dur: 0.16
+        blend_t: 0.0
+        blend_fresh: false
+        prev_dt: 1.0 / 60.0
+        q_cur: move q_cur
+        q_prev: move q_prev
+        q_tmp: Vec.filled<f64>(CHANNEL_COUNT, 0.0)
+        q_diff: Vec.filled<f64>(CHANNEL_COUNT, 0.0)
+        q_vel: Vec.filled<f64>(CHANNEL_COUNT, 0.0)
+        fx_phase: 0.0
+        dizzy_phase: 0.0
+        sp_vx: 0.0
+        sp_vz: 0.0
+        sp_tx: 0.0
+        sp_tz: 0.0
+        sp_ax: 0.0
+        sp_az: 0.0
+        tail_swish_x: 0.0
+        tail_swish_v: 0.0
+        gaze_yaw: 0.0
+        gaze_ex: 0.0
+        gaze_ey: 0.0
+        gaze_w: 1.0
+        foot_fl: FootState {}
+        foot_fr: FootState {}
+        foot_bl: FootState {}
+        foot_br: FootState {}
+    }
+}
+
+priv fn to_world_x(c: CatController, px: f64) -> f64 { px / c.scale }
+priv fn to_world_z(c: CatController, py: f64) -> f64 { py / (c.scale * SIN_ELEV) }
+priv fn to_screen_x(c: CatController, wx: f64) -> f64 { wx * c.scale }
+priv fn to_screen_y(c: CatController, wz: f64) -> f64 { wz * c.scale * SIN_ELEV }
+
+priv fn start_blend(mut c: CatController, dur: f64) {
+    c.blend_active = true
+    c.blend_dur = dur
+    c.blend_t = 0.0
+    c.blend_fresh = true
+}
+
+priv fn switch_clip(mut c: CatController, next: ClipId, blend_dur: f64, start_t: f64) {
+    if is_trick_clip(c.clip) || c.clip is .LieDown {
+        let yaw_off = c.q_cur[CH_ROOT_YAW]
+        c.yaw = wrap_angle(c.yaw + yaw_off)
+        c.desired_yaw = wrap_angle(c.desired_yaw + yaw_off)
+        c.q_prev[CH_ROOT_YAW] -= yaw_off
+        c.q_cur[CH_ROOT_YAW] = 0.0
+        c.yaw_vel = 0.0
+    }
+    c.clip = next
+    c.clip_t = start_t
+    start_blend(mut c, blend_dur)
+}
+
+priv fn start_dash(mut c: CatController) {
+    c.dash_active = true
+}
+
+pub fn CatController.set_bounds(mut c: CatController, ox: f64, oy: f64, w: f64, h: f64) {
+    c.origin_x = ox
+    c.origin_y = oy
+    c.bound_w = if w > 0.0 { w } else { 1920.0 }
+    c.bound_h = if h > 0.0 { h } else { 1080.0 }
+}
+
+pub fn CatController.set_scale(mut c: CatController, new_scale: f64) {
+    if new_scale <= 0.0 || new_scale == c.scale { return }
+    let ax = to_world_x(c, c.ptr_x)
+    let az = to_world_z(c, c.ptr_y)
+    c.scale = new_scale
+    let dx = to_world_x(c, c.ptr_x) - ax
+    let dz = to_world_z(c, c.ptr_y) - az
+    c.root_x += dx
+    c.root_z += dz
+    c.prev_target_x += dx
+    c.prev_target_z += dz
+    c.hold_x += dx
+    c.hold_z += dz
+    c.purr_hx += dx
+    c.purr_hz += dz
+    c.grab_x += dx
+    c.grab_z += dz
+    c.paw_hx += dx
+    c.paw_hz += dz
+    shift_foot(mut c.foot_fl, dx, dz)
+    shift_foot(mut c.foot_fr, dx, dz)
+    shift_foot(mut c.foot_bl, dx, dz)
+    shift_foot(mut c.foot_br, dx, dz)
+}
+
+priv fn shift_foot(mut f: FootState, dx: f64, dz: f64) {
+    if !f.init { return }
+    f.x += dx
+    f.z += dz
+    if f.stepping {
+        f.step_x += dx
+        f.step_z += dz
+        if f.has_step_t {
+            f.step_tx += dx
+            f.step_tz += dz
+        }
+    }
+}
+
+pub fn CatController.teleport_monitor(mut c: CatController, x: f64, y: f64, scale: f64, ox: f64, oy: f64, w: f64, h: f64) {
+    c.set_bounds(ox, oy, w, h)
+    c.scale = if scale > 0.0 { scale } else { 1.0 }
+    let lx = x - ox
+    let ly = y - oy
+    c.ptr_x = lx
+    c.ptr_y = ly
+    c.ptr_seen = false
+    c.hist.clear()
+    c.shake.reset()
+    let wx = to_world_x(c, lx)
+    let wz = to_world_z(c, ly)
+    c.root_x = wx - c.facts.reach * std.f64.sin(c.yaw)
+    c.root_z = wz - c.facts.reach * std.f64.cos(c.yaw)
+    c.vel_x = 0.0
+    c.vel_z = 0.0
+    c.chase_speed = 0.0
+    c.dash_active = false
+    c.prev_target_x = wx
+    c.prev_target_z = wz
+    c.quiet_ref_x = lx
+    c.quiet_ref_y = ly
+    c.foot_fl.init = false
+    c.foot_fr.init = false
+    c.foot_bl.init = false
+    c.foot_br.init = false
+}
+
+pub fn CatController.pointer_move(mut c: CatController, abs_x: f64, abs_y: f64, t_ms: f64) {
+    let x = clamp_f64(abs_x - c.origin_x, 0.0, c.bound_w)
+    let y = clamp_f64(abs_y - c.origin_y, 0.0, c.bound_h)
+    let dist = std.f64.hypot(x - c.ptr_x, y - c.ptr_y)
+    let dt_ms = if c.ptr_seen { t_ms - c.ptr_t } else { 1e9 }
+    let ts = if dt_ms < 0.0 { c.ptr_t } else { t_ms }
+    let jumped = dist > TUNE_JUMP_PX && (dt_ms > 70.0 || !c.ptr_seen)
+    c.ptr_x = x
+    c.ptr_y = y
+    c.ptr_t = ts
+    c.ptr_seen = true
+    if jumped {
+        start_dash(mut c)
+        c.shake.reset()
+        c.hist.clear()
+    }
+    c.hist.push(PtrSample { x, y, t: ts })
+    if c.hist.len() > 400 {
+        c.hist.drop_front(200)
+    }
+    if !jumped && c.shake.add(x, y, ts) {
+        let rd = c.shake.read(ts)
+        c.last_shake = rd
+        if rd.n >= 2 {
+            c.shake_seen_ms = ts
+        }
+        if !(rd.kind is .None) {
+            let blocked = (c.clip is .SpinFall) || c.grab_active || !c.shake_armed || ts < c.hard_cd_ms
+                || (rd.kind is .Soft && (c.soft_locked || ts < c.soft_cd_ms || c.clip is .Purr360))
+            if !blocked {
+                c.pending_shake = if rd.kind is .Hard { .Some(.SpinFall) } else { .Some(.Purr360) }
+                c.shake_armed = false
+            }
+        }
+    }
+}
+
+pub fn CatController.scroll(mut c: CatController, dx: f64, dy: f64, t_ms: f64) {
+    let val = if std.f64.abs(dy) >= std.f64.abs(dx) { dy } else { dx }
+    if val == 0.0 { return }
+    c.roll_d += clamp_f64(val, -600.0, 600.0)
+    c.roll_dir = sign_f64(val)
+    let base_t = std.f64.min(t_ms, c.now_ms + 100.0)
+    c.roll_until_ms = std.f64.max(c.roll_until_ms, base_t + TUNE_ROLL_QUIET * 1000.0)
+}
+
+priv fn wake_up(mut c: CatController, fast: bool) {
+    match c.clip {
+        .Sit | .Loading | .Roll => {
+            switch_clip(mut c, .Idle, 0.17, 0.0)
+            c.gait = .Idle
+            c.idle_phase = 0.0
+        }
+        .LieDown => {
+            if c.clip_t < c.facts.sit_at + 0.12 {
+                switch_clip(mut c, .Idle, 0.17, 0.0)
+                c.gait = .Idle
+                c.idle_phase = 0.0
+            } else {
+                switch_clip(mut c, .Wake, 0.12, 0.0)
+                c.clip_full_wake = !fast
+                if fast { c.hop_wake = 1.0 }
+            }
+        }
+        .Purr360 => {
+            switch_clip(mut c, .Idle, 0.14, 0.0)
+            c.gait = .Idle
+            c.idle_phase = 0.0
+        }
+        .Sleep => {
+            switch_clip(mut c, .Wake, 0.05, 0.0)
+            c.clip_full_wake = !fast
+            if fast { c.hop_wake = 1.0 }
+        }
+        .Wake => {
+            if fast && c.clip_full_wake {
+                if c.clip_t > c.facts.rise_at {
+                    switch_clip(mut c, .Idle, 0.16, 0.0)
+                    c.gait = .Idle
+                    c.idle_phase = 0.0
+                } else {
+                    c.clip_full_wake = false
+                }
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn queue_paw(mut c: CatController, side: PawSide) {
+    if c.clip is .Purr360 {
+        switch_clip(mut c, .Idle, 0.12, 0.0)
+    }
+    if is_rest_clip(c.clip) || c.clip is .Wake | .Loading | .Roll {
+        switch_clip(mut c, .Idle, 0.13, 0.0)
+        c.idle_phase = 0.0
+        c.gait = .Idle
+    }
+    if !c.paw_active {
+        c.paw_active = true
+        c.paw_side = side
+        c.paw_t = 0.0
+        c.paw_hit = false
+        c.paw_chained = false
+        c.paw_has_mv = false
+        c.paw_queue.clear()
+        return
+    }
+    if c.paw_queue.len() < 3 {
+        c.paw_queue.push(side)
+    } else {
+        c.paw_queue[2] = side
+    }
+}
+
+pub fn CatController.press(mut c: CatController, side: PawSide, abs_x: f64, abs_y: f64, t_ms: f64) {
+    c.pointer_move(abs_x, abs_y, t_ms)
+    c.quiet_s = 0.0
+    c.quiet_ref_x = c.ptr_x
+    c.quiet_ref_y = c.ptr_y
+    c.quiet_tol = 0.0
+    if (c.clip is .SpinFall) || (c.grab_active && c.grab_on) { return }
+    if !c.deferred_paws.is_empty() {
+        c.deferred_paws.push(side)
+        if c.deferred_paws.len() > 3 {
+            c.deferred_paws.drop_front(1)
+        }
+        return
+    }
+    let far = std.f64.hypot(to_world_x(c, c.ptr_x) - c.root_x, to_world_z(c, c.ptr_y) - c.root_z) > c.facts.reach + 45.0
+    if c.dash_active || (far && c.hold_w < 0.3) {
+        wake_up(mut c, true)
+        c.deferred_paws = [side]
+        return
+    }
+    queue_paw(mut c, side)
+}
+
+pub fn CatController.meow(mut c: CatController, loud_in: f64) {
+    if c.clip is .SpinFall { return }
+    let loud = clamp_f64(loud_in, 0.0, 1.0)
+    c.quiet_s = 0.0
+    c.quiet_tol = 0.0
+    c.quiet_ref_x = c.ptr_x
+    c.quiet_ref_y = c.ptr_y
+    if c.clip is .LieDown | .Sleep | .Wake {
+        switch_clip(mut c, .Idle, 0.16, 0.0)
+        c.idle_phase = 0.0
+        c.gait = .Idle
+    }
+    if !c.meow_active {
+        c.meow_active = true
+        c.meow_t = 0.0
+        c.meow_clock = 0.0
+        c.meow_loud = loud
+        c.meow_to = loud
+        return
+    }
+    c.meow_to = loud
+    if c.meow_t > MEOW_DOWN {
+        let cur = meow_at(c.meow_t)
+        let lo: f64 = 0.05
+        let hi: f64 = MEOW_UP
+        for _ in 0i32..12 {
+            let mid = (lo + hi) * 0.5
+            if meow_at(mid) < cur { lo = mid } else { hi = mid }
+        }
+        c.meow_t = lo
+    } else if c.meow_t > MEOW_UP {
+        c.meow_t = MEOW_UP
+    }
+}
+
+pub fn CatController.grab(mut c: CatController, height: f64, dy: f64) -> bool {
+    if c.clip is .SpinFall { return false }
+    c.face_active = false
+    c.deferred_paws.clear()
+    c.paw_active = false
+    c.paw_queue.clear()
+    c.quiet_tol = 0.0
+    if !(c.clip is .Idle) {
+        switch_clip(mut c, .Idle, 0.16, 0.0)
+        c.idle_phase = 0.0
+        c.gait = .Idle
+    }
+    let prev_g = if c.grab_active { c.grab_g } else { 0.0 }
+    let prev_off = if c.grab_active { c.grab_off } else { 0.0 }
+    let prev_t = if c.grab_active { c.grab_t } else { 0.0 }
+    c.grab_active = true
+    c.grab_on = true
+    c.grab_g = prev_g
+    c.grab_h = height
+    c.grab_dy = dy
+    c.grab_off = prev_off
+    c.grab_t = prev_t
+    true
+}
+
+pub fn CatController.drop(mut c: CatController) {
+    if c.grab_active {
+        c.grab_on = false
+    }
+}
+
+priv fn pointer_velocity(c: CatController) -> Vec2 {
+    let n = c.hist.len()
+    if n < 2 { return Vec2 {} }
+    let last = c.hist[n - 1]
+    let t_now = std.f64.max(c.now_ms, last.t)
+    let target_t = t_now - 50.0
+    let i = n - 1
+    while i > 0 && c.hist[i].t > target_t {
+        i -= 1
+    }
+    let r = c.hist[i]
+    let rx = r.x
+    let ry = r.y
+    if r.t < target_t && i + 1 < n {
+        let nxt = c.hist[i + 1]
+        if nxt.t - r.t > 120.0 {
+            rx = nxt.x
+            ry = nxt.y
+        } else {
+            let w = clamp_f64((target_t - r.t) / std.f64.max(1.0, nxt.t - r.t), 0.0, 1.0)
+            rx = mix(r.x, nxt.x, w)
+            ry = mix(r.y, nxt.y, w)
+        }
+    }
+    Vec2 { x: (last.x - rx) / 0.05, y: (last.y - ry) / 0.05 }
+}
+
+priv fn face_angle_penalty(c: CatController, wx: f64, wz: f64, ang: f64) -> f64 {
+    let sx = to_screen_x(c, wx - c.facts.reach * std.f64.sin(ang))
+    let sy = to_screen_y(c, wz - c.facts.reach * std.f64.cos(ang))
+    let px_pen = 0.06 * std.f64.max(0.0, std.f64.max(20.0 - sx / c.scale, sx / c.scale - (c.bound_w / c.scale - 20.0)))
+    let py_pen: f64 = if sy > 60.0 * c.scale && sy < c.bound_h { 0.0 } else { 50.0 }
+    px_pen + py_pen
+}
+
+priv fn preferred_face_angle(c: CatController) -> f64 {
+    let v = wrap_angle(c.yaw)
+    let lo = -1.35
+    let hi = -0.5
+    let wx = to_world_x(c, c.ptr_x)
+    let wz = to_world_z(c, c.ptr_y)
+    if v > lo && v < hi && face_angle_penalty(c, wx, wz, v) == 0.0 {
+        return v
+    }
+    let best_a = REST_HEADING
+    let best_cost = 1e9
+    for m_i in 0i32..41 {
+        let m = m_i - 20
+        let w = m.to_f64() * std.f64.PI / 20.0
+        let cost = std.f64.abs(wrap_angle(w - v))
+            + 3.0 * std.f64.abs(wrap_angle(w - clamp_f64(w, lo + 0.25, hi - 0.25)))
+            + face_angle_penalty(c, wx, wz, w)
+        if cost < best_cost {
+            best_cost = cost
+            best_a = w
+        }
+    }
+    best_a
+}
+
+priv fn step_kinematics(mut c: CatController, dt: f64, tx: f64, tz: f64, vx: f64, vz: f64) {
+    let ix = tx - c.root_x
+    let iz = tz - c.root_z
+    let dist = std.f64.hypot(ix, iz)
+    let d_safe = if dist > 1e-6 { dist } else { 1e-6 }
+    let speed_e = std.f64.hypot(vx, vz * ELEV_POW)
+    let reach = c.facts.reach
+
+    if !c.fleeing && c.back_accum > 7.0 && speed_e > 110.0 && c.hold_w == 0.0 && !c.face_active {
+        c.fleeing = true
+    }
+    if c.fleeing && (speed_e < 70.0 || c.hold_w > 0.0 || ix * vx + iz * vz > 0.3 * reach * std.f64.hypot(vx, vz)) {
+        c.fleeing = false
+    }
+
+    let lead_w = mix(TUNE_LEAD_LO, TUNE_LEAD_HI, smoothstep(150.0, 420.0, speed_e)) * (1.0 - c.hold_w)
+    let lx = vx * lead_w
+    let lz = vz * lead_w
+    let l_mag = std.f64.hypot(lx, lz)
+    let l_cap = 1.6 * reach
+    if l_mag > l_cap {
+        lx *= l_cap / l_mag
+        lz *= l_cap / l_mag
+    }
+    let jx = ix + lx
+    let jz = iz + lz
+    if c.face_active {
+        c.desired_yaw = wrap_angle(c.desired_yaw + clamp_f64(wrap_angle(c.face_to - c.desired_yaw), -c.face_w * dt, c.face_w * dt))
+    } else if c.fleeing {
+        c.desired_yaw = std.f64.atan2(vx, vz)
+    } else if c.hold_w < 0.3 && std.f64.hypot(jx, jz) > mix(0.45, 0.2, smoothstep(150.0, 420.0, speed_e)) * reach {
+        c.desired_yaw = std.f64.atan2(jx, jz)
+    }
+
+    let w_ang = wrap_angle(c.desired_yaw - c.yaw)
+    if std.f64.abs(w_ang) > 2.6 && c.turn_dir == 0.0 {
+        c.turn_dir = if std.f64.sin(c.yaw) > 0.0 { -1.0 } else { 1.0 }
+    }
+    if std.f64.abs(w_ang) > 2.4 && c.turn_dir != 0.0 && sign_f64(w_ang) != c.turn_dir {
+        w_ang += std.f64.TAU * c.turn_dir
+    } else {
+        c.turn_dir = if std.f64.abs(w_ang) > 0.6 { sign_f64(w_ang) } else { 0.0 }
+    }
+    let acc = TUNE_TURN * TUNE_TURN * w_ang - 2.0 * TUNE_TURN * c.yaw_vel
+    c.yaw_vel = clamp_f64(c.yaw_vel + acc * dt, -TUNE_TURN_MAX, TUNE_TURN_MAX)
+    c.yaw = wrap_angle(c.yaw + c.yaw_vel * dt)
+
+    let old_x = c.root_x
+    let old_z = c.root_z
+    if c.face_active {
+        let sx = tx - reach * std.f64.sin(c.yaw) - c.root_x
+        let sz = tz - reach * std.f64.cos(c.yaw) - c.root_z
+        let dm = std.f64.hypot(sx, sz)
+        let k = std.f64.min(1.0, 700.0 * dt / (if dm > 0.0 { dm } else { 1.0 }))
+        c.root_x += sx * k
+        c.root_z += sz * k
+        c.chase_speed = 0.0
+        c.dash_active = false
+    } else if d_safe > reach {
+        let excess = d_safe - reach
+        if c.grab_active && c.grab_on {
+            let rem = std.f64.min(excess * std.f64.exp(-dt / TUNE_GRAB_TOW), TUNE_GRAB_TOW_MAX)
+            c.root_x += ix / d_safe * (excess - rem)
+            c.root_z += iz / d_safe * (excess - rem)
+            c.chase_speed = 0.0
+            c.dash_active = false
+        } else {
+            let proj = std.f64.max(ELEV_POW, std.f64.hypot(ix, iz * ELEV_POW) / d_safe)
+            let excess_e = excess * proj
+            let align = mix(0.35, 1.0, smoothstep(-0.35, 0.75, std.f64.cos(w_ang)))
+            let cap_e = if c.dash_active { TUNE_CHASE_MAX * 1.15 } else { TUNE_CHASE_MAX }
+            let v_brake = std.f64.sqrt(2.0 * TUNE_CHASE_DECEL * excess_e)
+            let v_curve = std.f64.min(excess_e / TUNE_TOW, TUNE_CHASE_BASE + excess_e * TUNE_CHASE_GAIN)
+            let desired_e = std.f64.min(cap_e, std.f64.min(v_brake, v_curve)) * align
+            if desired_e > c.chase_speed {
+                c.chase_speed = std.f64.min(desired_e, c.chase_speed + TUNE_CHASE_ACCEL * align * dt)
+            } else {
+                c.chase_speed = std.f64.max(desired_e, c.chase_speed - TUNE_CHASE_DECEL * dt)
+            }
+            let step = std.f64.min(excess, (c.chase_speed / proj) * dt)
+            c.root_x += ix / d_safe * step
+            c.root_z += iz / d_safe * step
+            if excess - step < 15.0 { c.dash_active = false }
+        }
+    } else {
+        c.chase_speed *= std.f64.exp(-dt / 0.055)
+        c.dash_active = false
+    }
+
+    if !c.face_active && !c.dash_active {
+        let ix2 = tx - c.root_x
+        let iz2 = tz - c.root_z
+        let d2 = std.f64.hypot(ix2, iz2)
+        let d2s = if d2 > 1e-6 { d2 } else { 1e-6 }
+        let sy = std.f64.sin(c.yaw)
+        let cy = std.f64.cos(c.yaw)
+        let front = if d2s < 0.45 * reach { 1.0 } else { smoothstep(-0.1, 0.7, (ix2 * sy + iz2 * cy) / d2s) }
+        let cx = ix2 - reach * sy
+        let cz = iz2 - reach * cy
+        let u = std.f64.hypot(cx, cz)
+        let u_e = std.f64.hypot(cx, cz * ELEV_POW)
+        let near_w = 1.0 - smoothstep(reach + 4.0, reach + 28.0, d2s)
+        let h_speed = TUNE_BACK * (u / (if u_e > 0.0 { u_e } else { 1.0 })) * front
+            * (1.0 - 0.92 * smoothstep(260.0, 700.0, speed_e))
+            * near_w
+            * (if c.fleeing { 0.15 } else { 1.0 })
+        let ba = smoothstep(4.0, 13.0, c.back_accum) * (1.0 - smoothstep(95.0, 125.0, speed_e))
+        let fwd_v = vx * sy + vz * cy
+        let step_u = (1.0 - 0.85 * ba * smoothstep(4.0, 25.0, -fwd_v))
+            * std.f64.min(u * (1.0 - std.f64.exp(-dt / TUNE_BACK_LAG)), h_speed * dt)
+        if u > 1e-6 {
+            c.root_x += cx / u * step_u
+            c.root_z += cz / u * step_u
+        }
+        if fwd_v < -4.0 {
+            c.back_accum = std.f64.min(60.0, c.back_accum - fwd_v * dt * std.f64.hypot(sy, cy * ELEV_POW))
+            let lat_v = vx * cy - vz * sy
+            if std.f64.abs(lat_v) > 0.3 * speed_e {
+                if c.back_accum < 10.0 {
+                    c.dodge_side = if lat_v > 0.0 { -1.0 } else { 1.0 }
+                }
+            } else if c.dodge_side == 0.0 {
+                c.dodge_side = if sy > 0.0 { 1.0 } else { -1.0 }
+            }
+            let sidestep = std.f64.min(5.5 * ba * (-fwd_v), 430.0) * dt
+            c.root_x += cy * sidestep * c.dodge_side
+            c.root_z -= sy * sidestep * c.dodge_side
+        } else {
+            c.back_accum = std.f64.max(0.0, c.back_accum - 40.0 * dt - std.f64.max(0.0, fwd_v) * dt)
+            if c.back_accum == 0.0 { c.dodge_side = 0.0 }
+        }
+    }
+    c.vel_x = (c.root_x - old_x) / dt
+    c.vel_z = (c.root_z - old_z) / dt
+}
+
+priv fn foot_err(f: FootState, root_x: f64, root_z: f64, sy: f64, cy: f64, leg: LegPose) -> f64 {
+    let dx = f.x - root_x
+    let dz = f.z - root_z
+    let lz = dx * sy + dz * cy
+    (lz - leg.z) * (lz - leg.z) + 2.0 * (f.y - leg.y) * (f.y - leg.y)
+}
+
+priv fn match_gait_phase(c: CatController, is_run: bool) -> f64 {
+    if !c.foot_fl.init { return 0.0 }
+    let sy = std.f64.sin(c.yaw)
+    let cy = std.f64.cos(c.yaw)
+    let best_p: f64 = 0.0
+    let best_err: f64 = 1e9
+    for t in 0u64..24 {
+        let ph = t.to_f64() / 24.0
+        let m = if is_run { clip_run(ph) } else { clip_walk(ph) }
+        let e = foot_err(c.foot_fl, c.root_x, c.root_z, sy, cy, m.leg_fl)
+            + foot_err(c.foot_fr, c.root_x, c.root_z, sy, cy, m.leg_fr)
+            + foot_err(c.foot_bl, c.root_x, c.root_z, sy, cy, m.leg_bl)
+            + foot_err(c.foot_br, c.root_x, c.root_z, sy, cy, m.leg_br)
+        if e < best_err {
+            best_err = e
+            best_p = ph
+        }
+    }
+    best_p
+}
+
+priv fn apply_paw_overlay(mut c: CatController, mut p: Pose, dt: f64) {
+    let cid = paw_clip_id(c.paw_side)
+    let speed_mul = if !c.paw_queue.is_empty() { 1.7 } else { 1.0 }
+    let phase_mul = if c.paw_t < PAW_HIT_TIME { speed_mul } else { speed_mul * 1.25 }
+    c.paw_t += dt / cid.duration() * phase_mul
+    if c.paw_t >= PAW_HIT_TIME && !c.paw_hit {
+        c.paw_hit = true
+        c.paw_hx = c.prev_target_x
+        c.paw_hz = c.prev_target_z
+    }
+    if !c.paw_queue.is_empty() && c.paw_hit && c.paw_t > PAW_HIT_TIME + 0.08 {
+        let nxt = c.paw_queue[0]
+        c.paw_queue.drop_front(1)
+        c.paw_side = nxt
+        c.paw_t = 0.1
+        c.paw_hit = false
+        c.paw_chained = true
+        start_blend(mut c, 0.07)
+    }
+    if c.paw_t >= 1.0 {
+        c.paw_active = false
+        c.quiet_s = 0.0
+        return
+    }
+    let cur_cid = paw_clip_id(c.paw_side)
+    let t_pose = c.bank.eval(cur_cid, clamp_f64(c.paw_t, 0.0, 1.0), c.yaw)
+    let m_pose = c.bank.eval(cur_cid, 0.0, c.yaw)
+    let mv_target: f64 = if c.gait is .Idle { 0.0 } else { 1.0 }
+    if !c.paw_has_mv {
+        c.paw_mv = mv_target
+        c.paw_has_mv = true
+    } else {
+        c.paw_mv += (mv_target - c.paw_mv) * (1.0 - std.f64.exp(-dt / 0.05))
+    }
+    let y = (if c.paw_chained { 1.0 } else { smoothstep(0.0, 0.1, c.paw_t) }) * (1.0 - smoothstep(0.76, 1.0, c.paw_t))
+    let mv = c.paw_mv
+
+    let w_root = 1.0 - 0.6 * mv
+    let w_pelvis = 1.0 - 0.55 * mv
+    let w_chest = 1.0 - 0.3 * mv
+    let w_other = 1.0 - 0.15 * mv
+    let w_leg = 1.0 - mv
+
+    p.root.x += (t_pose.root.x - m_pose.root.x) * w_root
+    p.root.y += (t_pose.root.y - m_pose.root.y) * w_root
+    p.root.z += (t_pose.root.z - m_pose.root.z) * w_root
+    p.root.yaw += (t_pose.root.yaw - m_pose.root.yaw) * w_root
+    p.root.pitch += (t_pose.root.pitch - m_pose.root.pitch) * w_root
+    p.root.roll += (t_pose.root.roll - m_pose.root.roll) * w_root
+
+    p.pelvis.x += (t_pose.pelvis.x - m_pose.pelvis.x) * w_pelvis
+    p.pelvis.y += (t_pose.pelvis.y - m_pose.pelvis.y) * w_pelvis
+    p.pelvis.z += (t_pose.pelvis.z - m_pose.pelvis.z) * w_pelvis
+    p.pelvis.roll += (t_pose.pelvis.roll - m_pose.pelvis.roll) * w_pelvis
+
+    p.chest.x += (t_pose.chest.x - m_pose.chest.x) * w_chest
+    p.chest.y += (t_pose.chest.y - m_pose.chest.y) * w_chest
+    p.chest.z += (t_pose.chest.z - m_pose.chest.z) * w_chest
+    p.chest.roll += (t_pose.chest.roll - m_pose.chest.roll) * w_chest
+
+    p.head.x += (t_pose.head.x - m_pose.head.x) * w_other
+    p.head.y += (t_pose.head.y - m_pose.head.y) * w_other
+    p.head.z += (t_pose.head.z - m_pose.head.z) * w_other
+    p.head.yaw += (t_pose.head.yaw - m_pose.head.yaw) * w_other
+    p.head.pitch += (t_pose.head.pitch - m_pose.head.pitch) * w_other
+    p.head.roll += (t_pose.head.roll - m_pose.head.roll) * w_other
+
+    p.ear_l.pitch += (t_pose.ear_l.pitch - m_pose.ear_l.pitch) * w_other
+    p.ear_l.splay += (t_pose.ear_l.splay - m_pose.ear_l.splay) * w_other
+    p.ear_r.pitch += (t_pose.ear_r.pitch - m_pose.ear_r.pitch) * w_other
+    p.ear_r.splay += (t_pose.ear_r.splay - m_pose.ear_r.splay) * w_other
+
+    p.tail.lift += (t_pose.tail.lift - m_pose.tail.lift) * w_other
+    p.tail.side += (t_pose.tail.side - m_pose.tail.side) * w_other
+    p.tail.curl_up += (t_pose.tail.curl_up - m_pose.tail.curl_up) * w_other
+    p.tail.curl_side += (t_pose.tail.curl_side - m_pose.tail.curl_side) * w_other
+
+    p.eyes.open += (t_pose.eyes.open - m_pose.eyes.open) * w_other
+
+    let fl_active = c.paw_side is .Left | .Both
+    let fr_active = c.paw_side is .Right | .Both
+    if fl_active {
+        p.leg_fl = LegPose {
+            x: mix(p.leg_fl.x, t_pose.leg_fl.x, y)
+            y: mix(p.leg_fl.y, t_pose.leg_fl.y, y)
+            z: mix(p.leg_fl.z, t_pose.leg_fl.z, y)
+            curl: mix(p.leg_fl.curl, t_pose.leg_fl.curl, y)
+        }
+    } else {
+        p.leg_fl.x += (t_pose.leg_fl.x - m_pose.leg_fl.x) * w_leg
+        p.leg_fl.y += (t_pose.leg_fl.y - m_pose.leg_fl.y) * w_leg
+        p.leg_fl.z += (t_pose.leg_fl.z - m_pose.leg_fl.z) * w_leg
+        p.leg_fl.curl += (t_pose.leg_fl.curl - m_pose.leg_fl.curl) * w_leg
+    }
+    if fr_active {
+        p.leg_fr = LegPose {
+            x: mix(p.leg_fr.x, t_pose.leg_fr.x, y)
+            y: mix(p.leg_fr.y, t_pose.leg_fr.y, y)
+            z: mix(p.leg_fr.z, t_pose.leg_fr.z, y)
+            curl: mix(p.leg_fr.curl, t_pose.leg_fr.curl, y)
+        }
+    } else {
+        p.leg_fr.x += (t_pose.leg_fr.x - m_pose.leg_fr.x) * w_leg
+        p.leg_fr.y += (t_pose.leg_fr.y - m_pose.leg_fr.y) * w_leg
+        p.leg_fr.z += (t_pose.leg_fr.z - m_pose.leg_fr.z) * w_leg
+        p.leg_fr.curl += (t_pose.leg_fr.curl - m_pose.leg_fr.curl) * w_leg
+    }
+    p.leg_bl.x += (t_pose.leg_bl.x - m_pose.leg_bl.x) * w_leg
+    p.leg_bl.y += (t_pose.leg_bl.y - m_pose.leg_bl.y) * w_leg
+    p.leg_bl.z += (t_pose.leg_bl.z - m_pose.leg_bl.z) * w_leg
+    p.leg_bl.curl += (t_pose.leg_bl.curl - m_pose.leg_bl.curl) * w_leg
+    p.leg_br.x += (t_pose.leg_br.x - m_pose.leg_br.x) * w_leg
+    p.leg_br.y += (t_pose.leg_br.y - m_pose.leg_br.y) * w_leg
+    p.leg_br.z += (t_pose.leg_br.z - m_pose.leg_br.z) * w_leg
+    p.leg_br.curl += (t_pose.leg_br.curl - m_pose.leg_br.curl) * w_leg
+
+    p.fx.impact_l += t_pose.fx.impact_l - m_pose.fx.impact_l
+    p.fx.impact_r += t_pose.fx.impact_r - m_pose.fx.impact_r
+}
+
+priv fn quintic_weights(dur: f64, t: f64) -> (f64, f64) {
+    let w = std.f64.min(1.0, t / dur)
+    let w3 = w * w * w
+    let w4 = w3 * w
+    let w5 = w4 * w
+    (1.0 - 10.0 * w3 + 15.0 * w4 - 6.0 * w5, (w - 6.0 * w3 + 8.0 * w4 - 3.0 * w5) * dur)
+}
+
+priv fn apply_secondary_motion(mut c: CatController, mut p: Pose, dt: f64, nvx: f64, nvz: f64, wx: f64, wz: f64) {
+    let is_idle = c.clip is .Idle
+    let target_w: f64 = if is_idle { 1.0 } else if c.clip is .Sit | .Loading { 0.25 } else { 0.0 }
+    c.gaze_w += (target_w - c.gaze_w) * (1.0 - std.f64.exp(-dt / 0.09))
+    let sub = dt * 0.25
+    let vel_alpha = 1.0 - std.f64.exp(-sub / 0.03)
+    for _ in 0i32..4 {
+        c.sp_vx += (c.vel_x - c.sp_vx) * vel_alpha
+        c.sp_vz += (c.vel_z - c.sp_vz) * vel_alpha
+        c.sp_ax += ((c.sp_vx - c.sp_tx) * 300.0 - c.sp_ax * 17.0) * sub
+        c.sp_az += ((c.sp_vz - c.sp_tz) * 300.0 - c.sp_az * 17.0) * sub
+        c.sp_tx += c.sp_ax * sub
+        c.sp_tz += c.sp_az * sub
+        c.tail_swish_v += ((clamp_f64(c.yaw_vel, -9.0, 9.0) * 0.075 - c.tail_swish_x) * 210.0 - c.tail_swish_v * 13.0) * sub
+        c.tail_swish_x += c.tail_swish_v * sub
+    }
+    let cy = std.f64.cos(c.yaw)
+    let sy = std.f64.sin(c.yaw)
+    let jx = c.sp_tx - c.sp_vx
+    let jz = c.sp_tz - c.sp_vz
+    let w = c.gaze_w
+    let y_lag = soft_tanh((jx * sy + jz * cy) * 0.02, 6.0) * w
+    let n_lag = soft_tanh((jx * cy - jz * sy) * 0.016, 4.0) * w
+
+    p.pelvis.z += y_lag * 0.4
+    p.chest.z += y_lag * 0.8
+    p.head.z += y_lag * 1.35
+    p.head.y -= std.f64.abs(y_lag) * 0.3
+    p.chest.y -= std.f64.abs(y_lag) * 0.15
+    p.head.pitch += y_lag * 0.022
+    p.pelvis.x += n_lag * 0.3
+    p.chest.x += n_lag * 0.6
+    p.head.x += n_lag * 1.1
+    p.head.roll -= n_lag * 0.02
+    let ear_lag = std.f64.max(0.0, -y_lag) * 0.02
+    p.ear_l.pitch += ear_lag
+    p.ear_r.pitch += ear_lag
+
+    let swish = soft_tanh(c.tail_swish_x, 0.75) * w
+    p.tail.side -= swish * 0.6
+    p.tail.curl_side -= swish * 1.5
+    p.tail.curl_up += soft_tanh(y_lag * 0.05, 0.3)
+
+    let dx = wx + nvx * TUNE_LOOK - c.root_x
+    let dz = wz + nvz * TUNE_LOOK - c.root_z
+    let dist = std.f64.hypot(dx, dz)
+    let g_yaw: f64 = 0.0
+    let g_ex: f64 = 0.0
+    let g_ey: f64 = 0.0
+    if is_idle && dist > 0.5 * c.facts.reach {
+        let rel = wrap_angle(std.f64.atan2(dx, dz) - c.yaw)
+        g_yaw = clamp_f64(rel, -0.85, 0.85) * (if std.f64.abs(rel) > 2.6 { 0.3 } else { 1.0 })
+        g_ex = clamp_f64(rel * 1.4, -1.0, 1.0)
+        g_ey = -clamp_f64((c.facts.reach - dist) / c.facts.reach, 0.0, 0.6) - (if c.paw_active { 0.35 } else { 0.0 })
+    }
+    let alpha = 1.0 - std.f64.exp(-dt / 0.055)
+    c.gaze_yaw += (g_yaw * 0.8 - c.gaze_yaw) * alpha
+    c.gaze_ex += (g_ex - c.gaze_ex) * alpha
+    c.gaze_ey += (g_ey - c.gaze_ey) * alpha
+    p.head.yaw += c.gaze_yaw * w
+    p.head.roll -= c.gaze_yaw * 0.12 * w
+    p.eyes.look_x = clamp_f64(p.eyes.look_x + c.gaze_ex * w, -1.0, 1.0)
+    p.eyes.look_y = clamp_f64(p.eyes.look_y + c.gaze_ey * w, -1.0, 1.0)
+}
+
+priv fn update_one_foot(
+    mut f: FootState,
+    leg: LegPose,
+    cx: f64,
+    cz: f64,
+    m: f64,
+    w: f64,
+    dt: f64,
+    vel_x: f64,
+    vel_z: f64,
+    free_all: bool,
+    is_override: bool,
+    over_run: f64,
+    is_moving: bool
+) -> f64 {
+    let gx = cx + leg.x * m + leg.z * w
+    let gz = cz - leg.x * w + leg.z * m
+    if !f.init {
+        f.init = true
+        f.x = gx
+        f.z = gz
+        f.y = leg.y
+        f.rx = 0.0
+        f.rz = 0.0
+        f.h = 0.0
+        f.stepping = false
+        f.down = true
+    }
+    f.bx = gx
+    f.bz = gz
+    f.curl = leg.curl
+    f.by = leg.y
+    if free_all || leg.y > 0.9 || is_override {
+        f.stepping = false
+        f.down = false
+        let tau_d = if is_override { 0.03 } else if free_all { 0.05 } else { 0.04 }
+        let d = std.f64.exp(-dt / tau_d)
+        f.rx *= d
+        f.rz *= d
+        f.h *= d
+        return -1.0
+    }
+    if f.stepping {
+        f.step_u = std.f64.min(1.0, f.step_u + dt / f.step_dur)
+        let ja = smoothstep(0.0, 1.0, f.step_u)
+        let za = if !f.has_step_t { 1.0 } else { 1.0 - smoothstep(0.35, 0.7, f.step_u) }
+        let tq = gx + clamp_f64(vel_x * f.step_dur * 0.6, -14.0, 14.0)
+        let ia = gz + clamp_f64(vel_z * f.step_dur * 0.6, -14.0, 14.0)
+        f.step_tx = if za == 1.0 { tq } else { mix(f.step_tx, tq, za) }
+        f.step_tz = if za == 1.0 { ia } else { mix(f.step_tz, ia, za) }
+        f.has_step_t = true
+        f.rx = mix(f.step_x, f.step_tx, ja) - gx
+        f.rz = mix(f.step_z, f.step_tz, ja) - gz
+        let arc = std.f64.sin(std.f64.PI * f.step_u)
+        f.h = f.step_h * arc
+        f.curl = std.f64.max(f.curl, 0.5 * arc)
+        if f.step_u >= 1.0 {
+            f.stepping = false
+            f.down = true
+            f.h = 0.0
+        }
+        return -1.0
+    }
+    if f.down {
+        f.rx = f.x - gx
+        f.rz = f.z - gz
+    } else {
+        f.down = true
+    }
+    f.h *= std.f64.exp(-dt / 0.03)
+    if over_run > 0.0 && is_moving {
+        let d = std.f64.exp(-dt / 0.05 * over_run)
+        f.rx *= d
+        f.rz *= d
+    }
+    std.f64.hypot(f.rx, f.rz * ELEV_POW)
+}
+
+priv fn finalize_one_foot(
+    mut f: FootState,
+    leg: LegPose,
+    cx: f64,
+    cz: f64,
+    m: f64,
+    w: f64,
+    ox_add: f64,
+    oz_add: f64
+) -> LegPose {
+    let u = f.bx + f.rx + ox_add
+    let h = f.bz + f.rz + oz_add
+    f.x = u
+    f.z = h
+    f.y = leg.y + f.h
+    let dx = u - cx
+    let dz = h - cz
+    LegPose {
+        x: dx * m - dz * w
+        y: f.y
+        z: dx * w + dz * m
+        curl: f.curl
+    }
+}
+
+priv fn solve_feet(mut c: CatController, mut p: Pose, dt: f64, air_y: f64) {
+    let total_yaw = c.yaw + p.root.yaw
+    let m = std.f64.cos(total_yaw)
+    let w = std.f64.sin(total_yaw)
+    let cx = c.root_x + p.root.x
+    let cz = c.root_z + p.root.z
+    let grounded = c.clip is .Idle | .Sit | .Loading
+    let free_all = air_y > 1.2 || !grounded
+    let fl_over = (c.paw_active && (c.paw_side is .Left | .Both)) || (!c.paw_active && c.grab_active && c.grab_g > 0.02)
+    let fr_over = (c.paw_active && (c.paw_side is .Right | .Both)) || (!c.paw_active && c.grab_active && c.grab_g > 0.02)
+    let is_moving = !(c.gait is .Idle)
+
+    let e_fl = update_one_foot(mut c.foot_fl, p.leg_fl, cx, cz, m, w, dt, c.vel_x, c.vel_z, free_all, fl_over, c.run_overspeed, is_moving)
+    let e_fr = update_one_foot(mut c.foot_fr, p.leg_fr, cx, cz, m, w, dt, c.vel_x, c.vel_z, free_all, fr_over, c.run_overspeed, is_moving)
+    let e_bl = update_one_foot(mut c.foot_bl, p.leg_bl, cx, cz, m, w, dt, c.vel_x, c.vel_z, free_all, false, c.run_overspeed, is_moving)
+    let e_br = update_one_foot(mut c.foot_br, p.leg_br, cx, cz, m, w, dt, c.vel_x, c.vel_z, free_all, false, c.run_overspeed, is_moving)
+
+    let settling = c.smooth_speed < 14.0 && std.f64.abs(c.yaw_vel) < 0.6 && c.gait is .Idle
+    let spd_mag = std.f64.hypot(c.vel_x, c.vel_z * ELEV_POW) + std.f64.abs(c.yaw_vel) * 20.0
+    let step_dur = clamp_f64(0.17 - spd_mag * 2e-4, 0.09, 0.17)
+    let v_thresh = if settling { TUNE_SETTLE_AT } else { TUNE_STEP_AT }
+    let s_max = TUNE_STEP_MAX * (if c.gait is .Run { 1.4 } else { 1.0 })
+
+    let active_steps: i32 = 0
+    if c.foot_fl.stepping { active_steps += 1 }
+    if c.foot_fr.stepping { active_steps += 1 }
+    if c.foot_bl.stepping { active_steps += 1 }
+    if c.foot_br.stepping { active_steps += 1 }
+
+    // Trigger steps on feet exceeding threshold (prioritizing largest error).
+    for _ in 0i32..4 {
+        let best_i: i32 = -1
+        let best_e: f64 = -1.0
+        if e_fl >= 0.0 && !c.foot_fl.stepping && e_fl > best_e { best_e = e_fl; best_i = 0 }
+        if e_fr >= 0.0 && !c.foot_fr.stepping && e_fr > best_e { best_e = e_fr; best_i = 1 }
+        if e_bl >= 0.0 && !c.foot_bl.stepping && e_bl > best_e { best_e = e_bl; best_i = 2 }
+        if e_br >= 0.0 && !c.foot_br.stepping && e_br > best_e { best_e = e_br; best_i = 3 }
+        if best_i < 0 { break }
+        let opp_stepping = if best_i == 0 { c.foot_fr.stepping }
+            else if best_i == 1 { c.foot_fl.stepping }
+            else if best_i == 2 { c.foot_br.stepping }
+            else { c.foot_bl.stepping }
+        if best_e > s_max || (best_e > v_thresh && active_steps < 2 && !opp_stepping) {
+            let dur = if best_e > s_max { step_dur * 0.75 } else { step_dur }
+            let sh = clamp_f64(3.0 + best_e * 0.35, 3.0, 9.0)
+            if best_i == 0 {
+                c.foot_fl.stepping = true; c.foot_fl.step_u = 0.0; c.foot_fl.step_dur = dur; c.foot_fl.step_x = c.foot_fl.x; c.foot_fl.step_z = c.foot_fl.z; c.foot_fl.has_step_t = false; c.foot_fl.step_h = sh; e_fl = -1.0
+            } else if best_i == 1 {
+                c.foot_fr.stepping = true; c.foot_fr.step_u = 0.0; c.foot_fr.step_dur = dur; c.foot_fr.step_x = c.foot_fr.x; c.foot_fr.step_z = c.foot_fr.z; c.foot_fr.has_step_t = false; c.foot_fr.step_h = sh; e_fr = -1.0
+            } else if best_i == 2 {
+                c.foot_bl.stepping = true; c.foot_bl.step_u = 0.0; c.foot_bl.step_dur = dur; c.foot_bl.step_x = c.foot_bl.x; c.foot_bl.step_z = c.foot_bl.z; c.foot_bl.has_step_t = false; c.foot_bl.step_h = sh; e_bl = -1.0
+            } else {
+                c.foot_br.stepping = true; c.foot_br.step_u = 0.0; c.foot_br.step_dur = dur; c.foot_br.step_x = c.foot_br.x; c.foot_br.step_z = c.foot_br.z; c.foot_br.has_step_t = false; c.foot_br.step_h = sh; e_br = -1.0
+            }
+            active_steps += 1
+        } else {
+            break
+        }
+    }
+
+    // Compute paw-target or yarn-grab IK offsets for front legs.
+    let fl_ox: f64 = 0.0
+    let fl_oz: f64 = 0.0
+    let fr_ox: f64 = 0.0
+    let fr_oz: f64 = 0.0
+    let cy = std.f64.cos(c.yaw)
+    let sy = std.f64.sin(c.yaw)
+    if c.grab_active && !c.paw_active && c.grab_g > 0.02 {
+        let rx = c.prev_target_x - (c.root_x + c.facts.reach * sy)
+        let rz = c.prev_target_z - (c.root_z + c.facts.reach * cy)
+        let d = std.f64.hypot(rx, rz)
+        if d > 26.0 {
+            rx *= 26.0 / d
+            rz *= 26.0 / d
+        }
+        c.grab_x = c.root_x + c.facts.reach * sy + rx
+        c.grab_z = c.root_z + c.facts.reach * cy + rz
+        fl_ox = rx * c.grab_g
+        fl_oz = rz * c.grab_g
+        fr_ox = fl_ox
+        fr_oz = fl_oz
+        p.chest.x += (rx * cy - rz * sy) * 0.3 * c.grab_g
+        p.chest.z += (rx * sy + rz * cy) * 0.3 * c.grab_g
+    } else if c.paw_active {
+        let ea = smoothstep(0.12, PAW_HIT_TIME, c.paw_t) * (1.0 - smoothstep(0.56, 0.86, c.paw_t))
+        let eq = if c.paw_hit { c.paw_hx } else { c.prev_target_x }
+        let ez = if c.paw_hit { c.paw_hz } else { c.prev_target_z }
+        let hit_pose = c.bank.eval(paw_clip_id(c.paw_side), PAW_HIT_TIME, c.yaw)
+        let both = c.paw_side is .Both
+        let chest_k = if both { 0.125 } else { 0.25 }
+        if fl_over {
+            let ax = if both { 0.0 } else { hit_pose.leg_fl.x }
+            let az = hit_pose.leg_fl.z + 1.8
+            let fx = eq - (c.root_x + ax * cy + az * sy)
+            let fz = ez - (c.root_z - ax * sy + az * cy)
+            let dm = std.f64.hypot(fx, fz)
+            if dm > 26.0 { fx *= 26.0 / dm; fz *= 26.0 / dm }
+            fl_ox = fx * ea
+            fl_oz = fz * ea
+            p.chest.x += (fl_ox * cy - fl_oz * sy) * chest_k
+            p.chest.z += (fl_ox * sy + fl_oz * cy) * chest_k
+        }
+        if fr_over {
+            let ax = if both { 0.0 } else { hit_pose.leg_fr.x }
+            let az = hit_pose.leg_fr.z + 1.8
+            let fx = eq - (c.root_x + ax * cy + az * sy)
+            let fz = ez - (c.root_z - ax * sy + az * cy)
+            let dm = std.f64.hypot(fx, fz)
+            if dm > 26.0 { fx *= 26.0 / dm; fz *= 26.0 / dm }
+            fr_ox = fx * ea
+            fr_oz = fz * ea
+            p.chest.x += (fr_ox * cy - fr_oz * sy) * chest_k
+            p.chest.z += (fr_ox * sy + fr_oz * cy) * chest_k
+        }
+    }
+
+    p.leg_fl = finalize_one_foot(mut c.foot_fl, p.leg_fl, cx, cz, m, w, fl_ox, fl_oz)
+    p.leg_fr = finalize_one_foot(mut c.foot_fr, p.leg_fr, cx, cz, m, w, fr_ox, fr_oz)
+    p.leg_bl = finalize_one_foot(mut c.foot_bl, p.leg_bl, cx, cz, m, w, 0.0, 0.0)
+    p.leg_br = finalize_one_foot(mut c.foot_br, p.leg_br, cx, cz, m, w, 0.0, 0.0)
+}
+
+/// Advance the full procedural CatController by `dt_in` seconds at timestamp `t_ms`.
+pub fn CatController.update(mut c: CatController, dt_in: f64, t_ms: f64) -> CatUpdate {
+    let dt = clamp_f64(dt_in, 1e-4, 0.05)
+    c.now_ms = t_ms
+
+    let pv = pointer_velocity(c)
+    let p_speed = std.f64.hypot(pv.x, pv.y)
+    let moved_dist = std.f64.hypot(c.ptr_x - c.quiet_ref_x, c.ptr_y - c.quiet_ref_y)
+    c.quiet_s += dt
+    let wake_thresh = std.f64.max(
+        c.quiet_tol,
+        if c.clip is .Sleep | .LieDown { TUNE_WAKE_PX } else if is_rest_clip(c.clip) { 3.5 } else { 2.5 }
+    )
+    let moved = moved_dist > wake_thresh
+
+    if c.last_shake.n > 0 && c.now_ms - c.shake_seen_ms > TUNE_QUIET * 1000.0 {
+        c.last_shake = ShakeReading {}
+    }
+    if c.now_ms - c.shake_seen_ms > TUNE_QUIET * 1000.0 && c.now_ms > c.hard_cd_ms && !is_trick_clip(c.clip) {
+        c.shake_armed = true
+        c.soft_locked = false
+    }
+    if c.grab_active {
+        c.quiet_s = 0.0
+    }
+    if c.pending_shake is .Some(sh_clip) {
+        c.pending_shake = .None
+        if !(sh_clip is .Purr360 && c.clip is .SpinFall) {
+            c.paw_active = false
+            c.paw_queue.clear()
+            c.deferred_paws.clear()
+            c.face_active = false
+            c.dash_active = false
+            switch_clip(mut c, sh_clip, 0.1, 0.0)
+            c.purr_hx = if c.hold_w > 0.0 { c.hold_x } else { c.prev_target_x }
+            c.purr_hz = if c.hold_w > 0.0 { c.hold_z } else { c.prev_target_z }
+            c.purr_len = to_world_x(c, if c.last_shake.len > 0.0 { c.last_shake.len } else { 40.0 })
+            if sh_clip is .Purr360 {
+                c.shake_armed = true
+                c.purr_far = 0.0
+            }
+            c.soft_locked = true
+        }
+    }
+
+    // Update scroll roll velocity & activation.
+    c.roll_rate += (std.f64.abs(c.roll_d) / dt - c.roll_rate) * (1.0 - std.f64.exp(-dt / 0.14))
+    c.roll_d = 0.0
+    let rolling_input = c.now_ms < c.roll_until_ms
+    if rolling_input && !(c.clip is .Roll | .SpinFall) && !c.paw_active && c.deferred_paws.is_empty() && !c.grab_active {
+        c.face_active = false
+        switch_clip(mut c, .Roll, 0.15, 0.0)
+        c.roll_v = 0.0
+        c.roll_sum = 0.0
+        let side_ang = 65.0 * DEG * (if std.f64.sin(c.yaw) > 0.0 { 1.0 } else { -1.0 })
+        if !c.dash_active && c.smooth_speed < TUNE_WALK_ON {
+            c.face_active = true
+            c.face_to = side_ang
+            c.face_w = 260.0 / c.facts.reach
+        }
+    }
+
+    // Advance active clip clock and state transitions.
+    let dur = c.clip.duration()
+    match c.clip {
+        .SpinFall => {
+            c.clip_t += dt / dur
+            c.quiet_s = 0.0
+            c.quiet_ref_x = c.ptr_x
+            c.quiet_ref_y = c.ptr_y
+            if c.clip_t >= 1.0 {
+                switch_clip(mut c, .Idle, 0.12, 0.0)
+                c.gait = .Idle
+                c.idle_phase = 0.0
+                c.hard_cd_ms = c.now_ms + TUNE_COOLDOWN * 1000.0
+                c.shake_armed = false
+                if std.f64.hypot(to_world_x(c, c.ptr_x) - c.root_x, to_world_z(c, c.ptr_y) - c.root_z) > c.facts.reach + 30.0 {
+                    start_dash(mut c)
+                }
+            }
+        }
+        .Purr360 => {
+            c.clip_t += dt / dur
+            c.quiet_s = 0.0
+            c.quiet_ref_x = c.ptr_x
+            c.quiet_ref_y = c.ptr_y
+            let d_far = std.f64.hypot(to_world_x(c, c.ptr_x) - c.purr_hx, to_world_z(c, c.ptr_y) - c.purr_hz)
+            c.purr_far = if d_far > std.f64.max(80.0, c.purr_len * 1.2) { c.purr_far + dt } else { 0.0 }
+            let abort_far = c.purr_far > 0.14
+            if c.clip_t >= 1.0 || abort_far {
+                switch_clip(mut c, .Idle, if abort_far { 0.14 } else { 0.1 }, 0.0)
+                c.gait = .Idle
+                c.idle_phase = 0.0
+                c.soft_cd_ms = c.now_ms + TUNE_COOLDOWN * 1000.0
+            }
+        }
+        .Wake => {
+            let fast = !c.clip_full_wake
+            let eff_dur = if fast { TUNE_FAST_WAKE / c.facts.rise_at } else { dur }
+            c.clip_t += dt / eff_dur
+            if c.clip_full_wake && (moved_dist > std.f64.max(TUNE_RUN_WAKE_PX, c.quiet_tol) || (p_speed > 260.0 && moved_dist > c.quiet_tol + 8.0)) {
+                wake_up(mut c, true)
+            }
+            let done = if fast { c.clip_t >= c.facts.rise_at } else { c.clip_t >= 1.0 }
+            if done {
+                switch_clip(mut c, .Idle, if fast { 0.18 } else { 0.05 }, 0.0)
+                c.gait = .Idle
+                c.idle_phase = 0.0
+                c.quiet_s = 0.0
+                c.quiet_ref_x = c.ptr_x
+                c.quiet_ref_y = c.ptr_y
+                c.quiet_tol = 0.0
+            }
+        }
+        .Sit | .LieDown | .Sleep => {
+            c.clip_t += dt / dur
+            if moved {
+                wake_up(mut c, moved_dist > TUNE_RUN_WAKE_PX || p_speed > 260.0)
+            } else if c.clip is .LieDown && c.clip_t >= 1.0 {
+                switch_clip(mut c, .Sleep, 0.05, 0.0)
+            } else if c.clip is .Sit && c.quiet_s > TUNE_SLEEP_AFTER {
+                switch_clip(mut c, .LieDown, 0.12, c.facts.sit_at)
+            }
+        }
+        .Roll => {
+            c.quiet_s = 0.0
+            let target_v = if rolling_input {
+                c.roll_dir * mix(TUNE_ROLL_RATE_LO, TUNE_ROLL_RATE_HI, smoothstep(TUNE_ROLL_PX_LO, TUNE_ROLL_PX_HI, c.roll_rate))
+            } else {
+                let s = if c.roll_v < 0.0 { -1.0 } else { 1.0 }
+                s * std.f64.max(std.f64.abs(c.roll_v), TUNE_ROLL_FINISH)
+            }
+            c.roll_v += (target_v - c.roll_v) * (1.0 - std.f64.exp(-dt / 0.07))
+            let before_up = c.clip_t - TUNE_ROLL_UP
+            c.clip_t += c.roll_v * dt
+            c.roll_sum += std.f64.abs(c.roll_v) * dt
+            let after_up = c.clip_t - TUNE_ROLL_UP
+            let crossed = std.f64.floor(before_up) != std.f64.floor(after_up)
+            if !rolling_input && crossed && c.roll_sum > 0.6 {
+                c.clip_t = TUNE_ROLL_UP
+                switch_clip(mut c, .Idle, 0.26, 0.0)
+                c.gait = .Idle
+                c.idle_phase = 0.0
+                c.quiet_ref_x = c.ptr_x
+                c.quiet_ref_y = c.ptr_y
+                c.quiet_tol = 0.0
+            }
+        }
+        _ => ()
+    }
+
+    if moved && !(c.clip is .Wake) {
+        c.quiet_s = 0.0
+        c.quiet_ref_x = c.ptr_x
+        c.quiet_ref_y = c.ptr_y
+        c.quiet_tol = 0.0
+        if c.face_active && moved_dist > 0.0 { c.face_active = false }
+    }
+    let away = std.f64.hypot(to_world_x(c, c.ptr_x) - c.root_x, to_world_z(c, c.ptr_y) - c.root_z) - c.facts.reach
+    if c.paw_active || c.dash_active || away > 12.0 || c.chase_speed > 20.0 {
+        c.quiet_s = std.f64.min(c.quiet_s, 0.05)
+    }
+
+    let holding_shake = !c.grab_active && c.last_shake.n >= 2 && !is_trick_clip(c.clip)
+    if c.grab_active {
+        let target_off = if c.grab_on { c.grab_dy } else { 0.0 }
+        c.grab_off += (target_off - c.grab_off) * (1.0 - std.f64.exp(-dt / 0.06))
+    }
+    let wx = to_world_x(c, c.ptr_x)
+    let wz = to_world_z(c, c.ptr_y + (if c.grab_active { c.grab_off } else { 0.0 }))
+    let nvx = pv.x / c.scale
+    let nvz = pv.y / (c.scale * SIN_ELEV)
+    let fx = wx
+    let fz = wz
+
+    if holding_shake {
+        let sx = to_world_x(c, c.last_shake.x)
+        let sz = to_world_z(c, c.last_shake.y)
+        if c.hold_w < 0.02 {
+            c.hold_x = sx
+            c.hold_z = sz
+        }
+        let ha = 1.0 - std.f64.exp(-dt / 0.1)
+        c.hold_x += (sx - c.hold_x) * ha
+        c.hold_z += (sz - c.hold_z) * ha
+        if std.f64.hypot(wx - c.hold_x, wz - c.hold_z) > to_world_x(c, c.last_shake.len) * 1.25 + 40.0 {
+            c.last_shake = ShakeReading {}
+        }
+    }
+    c.hold_w += ((if holding_shake { 1.0 } else { 0.0 }) - c.hold_w) * (1.0 - std.f64.exp(-dt / 0.05))
+    if c.hold_w < 0.003 { c.hold_w = 0.0 }
+    if c.hold_w > 0.0 {
+        fx = mix(fx, c.hold_x, c.hold_w)
+        fz = mix(fz, c.hold_z, c.hold_w)
+        nvx *= 1.0 - c.hold_w
+        nvz *= 1.0 - c.hold_w
+    }
+    if c.clip is .Purr360 {
+        fx = c.purr_hx
+        fz = c.purr_hz
+        nvx = 0.0
+        nvz = 0.0
+    }
+
+    let idle_calm = (c.clip is .Idle) && !c.grab_active && !c.paw_active && !c.dash_active && c.hold_w == 0.0 && (c.gait is .Idle) && away <= 12.0 && c.chase_speed <= 20.0
+    if idle_calm && !c.face_active && c.quiet_s > TUNE_FACE_AFTER {
+        let pref = preferred_face_angle(c)
+        if std.f64.abs(wrap_angle(pref - c.yaw)) > 0.25 {
+            c.face_active = true
+            c.face_to = pref
+            c.face_w = 95.0 / c.facts.reach
+        }
+    }
+    if idle_calm && !c.face_active && c.meow_active && c.meow_t < 0.5 && std.f64.cos(c.yaw) < 0.45 {
+        c.face_active = true
+        c.face_to = preferred_face_angle(c)
+        c.face_w = 330.0 / c.facts.reach
+    }
+    if c.face_active && (std.f64.abs(wrap_angle(c.face_to - c.yaw)) < 0.03 || c.paw_active) {
+        c.face_active = false
+    }
+    if c.clip is .SpinFall && c.clip_t > 0.05 && c.clip_t < 0.4 {
+        let rate = std.f64.min(1.0, dt / (0.4 - c.clip_t) / ClipId.SpinFall.duration())
+        c.yaw = wrap_angle(c.yaw + wrap_angle(REST_HEADING - c.yaw) * rate)
+        c.desired_yaw = c.yaw
+    }
+
+    if !(c.clip is .SpinFall) && !is_rest_clip(c.clip) && !(c.clip is .Wake && c.clip_full_wake) {
+        let steps_f = std.f64.max(1.0, std.f64.ceil(dt / 0.006))
+        let steps = steps_f.to_i32()
+        let sub_dt = dt / steps_f
+        let avg_vx: f64 = 0.0
+        let avg_vz: f64 = 0.0
+        for s_i in 1..=steps {
+            let u = s_i.to_f64() / steps_f
+            step_kinematics(mut c, sub_dt, mix(c.prev_target_x, fx, u), mix(c.prev_target_z, fz, u), nvx, nvz)
+            avg_vx += c.vel_x / steps_f
+            avg_vz += c.vel_z / steps_f
+        }
+        c.vel_x = avg_vx
+        c.vel_z = avg_vz
+    } else {
+        c.vel_x = 0.0
+        c.vel_z = 0.0
+        c.chase_speed = 0.0
+        c.yaw_vel *= std.f64.exp(-dt / 0.05)
+    }
+    c.prev_target_x = fx
+    c.prev_target_z = fz
+
+    let cy = std.f64.cos(c.yaw)
+    let sy = std.f64.sin(c.yaw)
+    let persp = std.f64.hypot(sy, cy * 0.72)
+    let fwd_spd = c.vel_x * sy + c.vel_z * cy
+    let tot_spd = std.f64.hypot(c.vel_x, c.vel_z)
+    let lat_spd = c.vel_x * cy - c.vel_z * sy
+    c.smooth_speed += (std.f64.hypot(fwd_spd, 0.45 * lat_spd) - c.smooth_speed) * (1.0 - std.f64.exp(-dt / 0.045))
+
+    if !c.deferred_paws.is_empty() {
+        let dist_rem = std.f64.hypot(wx - c.root_x, wz - c.root_z) - c.facts.reach
+        let eta = if c.chase_speed > 1.0 { dist_rem / c.chase_speed } else { 0.0 }
+        if dist_rem < 22.0 || (c.chase_speed > 60.0 && eta < 0.07) || c.hold_w > 0.5 {
+            let q = std.mem.take(mut c.deferred_paws)
+            for i in 0..q.len() {
+                queue_paw(mut c, q[i])
+            }
+        }
+    }
+
+    let eff_speed = c.smooth_speed * persp
+    if c.clip is .Idle {
+        let prev_gait = c.gait
+        if c.grab_active && c.gait is .Run { c.gait = .Walk }
+        c.walk_off_t = if eff_speed < TUNE_WALK_OFF { c.walk_off_t + dt } else { 0.0 }
+        if c.gait is .Run {
+            if eff_speed < TUNE_RUN_OFF {
+                c.gait = if eff_speed < TUNE_WALK_ON { .Idle } else { .Walk }
+            }
+        } else if eff_speed > TUNE_RUN_ON && !c.grab_active {
+            c.run_on_t += dt
+            if c.run_on_t > 0.07 * (1.0 - smoothstep(190.0, 290.0, eff_speed)) {
+                c.gait = .Run
+            }
+        } else if c.gait is .Walk {
+            if c.walk_off_t > 0.05 { c.gait = .Idle }
+        } else if eff_speed > TUNE_WALK_ON && !c.face_active {
+            c.gait = .Walk
+        }
+        if eff_speed <= TUNE_RUN_ON { c.run_on_t = 0.0 }
+        if c.gait != prev_gait {
+            if c.gait is .Idle {
+                c.idle_phase = 0.0
+                start_blend(mut c, 0.17)
+            } else {
+                c.gait_phase = match_gait_phase(c, c.gait is .Run)
+                start_blend(mut c, if prev_gait is .Idle { 0.13 } else { 0.11 })
+            }
+        }
+        if c.gait is .Idle {
+            c.idle_phase += dt / ClipId.Idle.duration()
+        }
+    }
+
+    let stride_stretch: f64 = 1.0
+    c.run_overspeed = 0.0
+    let target_air: f64 = 0.0
+    if c.clip is .Idle && !(c.gait is .Idle) {
+        let is_run = c.gait is .Run
+        let stride = if is_run { c.facts.run.stride } else { c.facts.walk.stride }
+        let ease = if is_run { TUNE_EASE_RUN } else { TUNE_EASE_WALK }
+        let rate_cap = if is_run { TUNE_RUN_RATE } else { TUNE_WALK_RATE }
+        let cy4 = cy * cy * cy * cy
+        let max_st = mix(TUNE_STRETCH_LO, TUNE_STRETCH_HI, cy4)
+        stride_stretch = clamp_f64(c.smooth_speed / (stride * ease), 1.0, max_st)
+        let cadence = (if std.f64.abs(fwd_spd) > 0.4 * tot_spd { fwd_spd } else { 0.0 }) / (stride * stride_stretch)
+        let max_cad = rate_cap * 1.02
+        if is_run {
+            c.run_overspeed = smoothstep(1.0, 1.25, std.f64.abs(cadence) / max_cad)
+        }
+        if is_run && c.run_overspeed > 0.0 {
+            let fq = clamp_f64(std.f64.abs(cadence) / max_cad, 1.0, 4.0)
+            let b_idx = std.f64.floor(frac(c.gait_phase) * 72.0).to_u64() % 72
+            let air_u = c.facts.run.air[b_idx]
+            cadence = sign_f64(cadence) * (if air_u >= 0.0 { mix(max_cad, 2.7, smoothstep(1.0, 2.0, fq)) } else { max_cad * mix(1.0, 1.45, smoothstep(1.0, 2.0, fq)) })
+            target_air = if air_u >= 0.0 { std.f64.sin(std.f64.PI * air_u) * 9.0 * smoothstep(1.0, 2.4, fq) } else { 0.0 }
+        } else {
+            cadence = clamp_f64(cadence, -max_cad, max_cad)
+        }
+        if is_run && std.f64.abs(cadence) < 1.6 {
+            cadence = if cadence < -0.3 { cadence } else { 1.6 }
+        }
+        c.gait_phase = frac(c.gait_phase + cadence * dt)
+    }
+    c.air_lift += (target_air - c.air_lift) * (1.0 - std.f64.exp(-dt / 0.03))
+
+    if idle_calm && !c.face_active && c.quiet_s > TUNE_SIT_AFTER {
+        switch_clip(mut c, .Sit, 0.34, 0.0)
+    }
+
+    // Evaluate base pose for current clip.
+    let pose = if c.clip is .Idle {
+        if c.gait is .Idle {
+            clip_idle(frac(c.idle_phase))
+        } else {
+            let p_g = if c.gait is .Run { clip_run(c.gait_phase) } else { clip_walk(c.gait_phase) }
+            if stride_stretch > 1.0 {
+                if c.gait is .Run {
+                    p_g.leg_fl.z = c.facts.run.mid_fl + (p_g.leg_fl.z - c.facts.run.mid_fl) * stride_stretch
+                    p_g.leg_fr.z = c.facts.run.mid_fr + (p_g.leg_fr.z - c.facts.run.mid_fr) * stride_stretch
+                    p_g.leg_bl.z = c.facts.run.mid_bl + (p_g.leg_bl.z - c.facts.run.mid_bl) * stride_stretch
+                    p_g.leg_br.z = c.facts.run.mid_br + (p_g.leg_br.z - c.facts.run.mid_br) * stride_stretch
+                } else {
+                    p_g.leg_fl.z = c.facts.walk.mid_fl + (p_g.leg_fl.z - c.facts.walk.mid_fl) * stride_stretch
+                    p_g.leg_fr.z = c.facts.walk.mid_fr + (p_g.leg_fr.z - c.facts.walk.mid_fr) * stride_stretch
+                    p_g.leg_bl.z = c.facts.walk.mid_bl + (p_g.leg_bl.z - c.facts.walk.mid_bl) * stride_stretch
+                    p_g.leg_br.z = c.facts.walk.mid_br + (p_g.leg_br.z - c.facts.walk.mid_br) * stride_stretch
+                }
+            }
+            p_g
+        }
+    } else {
+        let u = if c.clip.is_loop() { frac(c.clip_t) } else { clamp_f64(c.clip_t, 0.0, 1.0) }
+        c.bank.eval(c.clip, u, c.yaw)
+    }
+
+    // Apply paw swat overlay.
+    if c.paw_active {
+        apply_paw_overlay(mut c, mut pose, dt)
+    }
+
+    // Apply yarn grab stretch overlay.
+    if c.grab_active {
+        let near = !c.dash_active && std.f64.hypot(wx - c.root_x, wz - c.root_z) < c.facts.reach + 34.0
+        c.grab_t += dt
+        let g_target: f64 = if c.grab_on && near && c.clip is .Idle { 1.0 } else { 0.0 }
+        c.grab_g += (g_target - c.grab_g) * (1.0 - std.f64.exp(-dt / 0.075))
+        if (c.clip is .SpinFall) || (!c.grab_on && c.grab_g < 0.01) {
+            c.grab_active = false
+        } else {
+            let st = clip_stretch_at(frac(c.grab_t / ClipId.Stretch.duration()), c.grab_h)
+            let g = c.grab_g
+            pose.pelvis.x = mix(pose.pelvis.x, st.pelvis.x, g * 0.85)
+            pose.pelvis.y = mix(pose.pelvis.y, st.pelvis.y, g * 0.85)
+            pose.pelvis.z = mix(pose.pelvis.z, st.pelvis.z, g * 0.85)
+            pose.pelvis.roll = mix(pose.pelvis.roll, st.pelvis.roll, g * 0.85)
+            pose.chest.x = mix(pose.chest.x, st.chest.x, g * 0.9)
+            pose.chest.y = mix(pose.chest.y, st.chest.y, g * 0.9)
+            pose.chest.z = mix(pose.chest.z, st.chest.z, g * 0.9)
+            pose.chest.roll = mix(pose.chest.roll, st.chest.roll, g * 0.9)
+            pose.head.x = mix(pose.head.x, st.head.x, g * 0.9)
+            pose.head.y = mix(pose.head.y, st.head.y, g * 0.9)
+            pose.head.z = mix(pose.head.z, st.head.z, g * 0.9)
+            pose.head.yaw = mix(pose.head.yaw, st.head.yaw, g * 0.9)
+            pose.head.pitch = mix(pose.head.pitch, st.head.pitch, g * 0.9)
+            pose.head.roll = mix(pose.head.roll, st.head.roll, g * 0.9)
+            pose.ear_l.pitch = mix(pose.ear_l.pitch, st.ear_l.pitch, g)
+            pose.ear_l.splay = mix(pose.ear_l.splay, st.ear_l.splay, g)
+            pose.ear_r.pitch = mix(pose.ear_r.pitch, st.ear_r.pitch, g)
+            pose.ear_r.splay = mix(pose.ear_r.splay, st.ear_r.splay, g)
+            pose.tail.lift = mix(pose.tail.lift, st.tail.lift, g * 0.9)
+            pose.tail.side = mix(pose.tail.side, st.tail.side, g * 0.9)
+            pose.tail.curl_up = mix(pose.tail.curl_up, st.tail.curl_up, g * 0.9)
+            pose.tail.curl_side = mix(pose.tail.curl_side, st.tail.curl_side, g * 0.9)
+            pose.leg_bl.z -= 5.0 * g
+            pose.leg_br.z -= 5.0 * g
+            pose.leg_fl = LegPose {
+                x: mix(pose.leg_fl.x, st.leg_fl.x, g)
+                y: mix(pose.leg_fl.y, st.leg_fl.y, g)
+                z: mix(pose.leg_fl.z, st.leg_fl.z, g)
+                curl: mix(pose.leg_fl.curl, st.leg_fl.curl, g)
+            }
+            pose.leg_fr = LegPose {
+                x: mix(pose.leg_fr.x, st.leg_fr.x, g)
+                y: mix(pose.leg_fr.y, st.leg_fr.y, g)
+                z: mix(pose.leg_fr.z, st.leg_fr.z, g)
+                curl: mix(pose.leg_fr.curl, st.leg_fr.curl, g)
+            }
+        }
+    }
+
+    // Apply meow additive overlay.
+    if c.meow_active {
+        c.meow_t += dt / ClipId.Meow.duration()
+        c.meow_clock += dt
+        c.meow_loud += (c.meow_to - c.meow_loud) * (1.0 - std.f64.exp(-dt / 0.05))
+        c.quiet_s = std.f64.min(c.quiet_s, 0.1)
+        if c.meow_t >= 1.0 || c.clip is .SpinFall {
+            c.meow_active = false
+        } else {
+            apply_scream(mut pose, meow_at(c.meow_t), c.meow_loud, c.meow_clock)
+        }
+    }
+
+    // 66-channel quintic Hermite pose cross-fading.
+    pose.pack(mut c.q_tmp.view_of_mut())
+    if c.blend_active {
+        if c.blend_fresh {
+            c.blend_fresh = false
+            for i in 0..CHANNEL_COUNT {
+                let eq = c.q_cur[i] - c.q_tmp[i]
+                let ev = c.q_cur[i] - c.q_prev[i]
+                if is_angle_channel(i) {
+                    eq = wrap_angle(eq)
+                    ev = wrap_angle(ev)
+                }
+                ev /= c.prev_dt
+                let cap = 3.0 * std.f64.abs(eq) / c.blend_dur
+                c.q_diff[i] = eq
+                let lim = if ev * eq > 0.0 { cap * 0.5 } else { cap }
+                c.q_vel[i] = sign_f64(ev) * std.f64.min(std.f64.abs(ev), lim)
+            }
+        }
+        c.blend_t += dt
+        let w_body = quintic_weights(c.blend_dur, c.blend_t)
+        let w_tail = quintic_weights(c.blend_dur * 1.6, c.blend_t)
+        for i in 0..CHANNEL_COUNT {
+            let wt = if is_tail_channel(i) { w_tail } else { w_body }
+            c.q_tmp[i] += c.q_diff[i] * wt.0 + c.q_vel[i] * wt.1
+        }
+        pose.unpack(c.q_tmp.view_of())
+        pose.fx.zzz = clamp_f64(pose.fx.zzz, 0.0, 1.0)
+        pose.fx.hearts = clamp_f64(pose.fx.hearts, 0.0, 1.0)
+        pose.fx.stars = clamp_f64(pose.fx.stars, 0.0, 1.0)
+        pose.fx.impact_l = clamp_f64(pose.fx.impact_l, 0.0, 1.0)
+        pose.fx.impact_r = clamp_f64(pose.fx.impact_r, 0.0, 1.0)
+        pose.fx.purr = clamp_f64(pose.fx.purr, 0.0, 1.0)
+        pose.fx.meow = clamp_f64(pose.fx.meow, 0.0, 1.0)
+        pose.fx.loud = clamp_f64(pose.fx.loud, 0.0, 1.0)
+        pose.eyes.open = clamp_f64(pose.eyes.open, 0.0, 1.0)
+        pose.eyes.happy = clamp_f64(pose.eyes.happy, 0.0, 1.0)
+        pose.eyes.dizzy = clamp_f64(pose.eyes.dizzy, 0.0, 1.0)
+        pose.leg_fl.curl = clamp_f64(pose.leg_fl.curl, 0.0, 1.0)
+        pose.leg_fr.curl = clamp_f64(pose.leg_fr.curl, 0.0, 1.0)
+        pose.leg_bl.curl = clamp_f64(pose.leg_bl.curl, 0.0, 1.0)
+        pose.leg_br.curl = clamp_f64(pose.leg_br.curl, 0.0, 1.0)
+        if pose.root.roll == 0.0 {
+            pose.leg_fl.y = std.f64.max(pose.leg_fl.y, 0.0)
+            pose.leg_fr.y = std.f64.max(pose.leg_fr.y, 0.0)
+            pose.leg_bl.y = std.f64.max(pose.leg_bl.y, 0.0)
+            pose.leg_br.y = std.f64.max(pose.leg_br.y, 0.0)
+        }
+        if c.blend_t >= c.blend_dur * 1.6 {
+            c.blend_active = false
+        }
+    }
+    for i in 0..CHANNEL_COUNT {
+        c.q_prev[i] = c.q_cur[i]
+        c.q_cur[i] = c.q_tmp[i]
+    }
+    c.prev_dt = dt
+
+    if c.clip is .Sleep | .SpinFall | .Purr360 {
+        c.fx_phase = pose.fx.phase
+    } else {
+        c.fx_phase = frac(c.fx_phase + dt * 0.35)
+    }
+    pose.fx.phase = c.fx_phase
+    if c.clip is .SpinFall {
+        c.dizzy_phase = pose.eyes.phase
+    } else {
+        pose.eyes.phase = c.dizzy_phase
+    }
+
+    // Secondary motion, gaze tracking, hop lift, and foot-locking IK.
+    apply_secondary_motion(mut c, mut pose, dt, nvx, nvz, wx, wz)
+    c.hop_wake = std.f64.max(0.0, c.hop_wake - dt / 0.3)
+    let turn_hop = if c.clip is .Idle { 4.5 * smoothstep(9.0, 15.0, std.f64.abs(c.yaw_vel)) } else { 0.0 }
+    let lift = c.air_lift + 11.0 * std.f64.sin(std.f64.PI * c.hop_wake) + turn_hop
+    if lift > 0.0 {
+        pose.root.y += lift
+        pose.shadow.scale *= 1.0 - 0.012 * lift
+        pose.shadow.alpha *= 1.0 - 0.015 * lift
+    }
+    solve_feet(mut c, mut pose, dt, lift)
+    pose.root.yaw += c.yaw
+
+    CatUpdate {
+        pose: move pose
+        x: c.origin_x + to_screen_x(c, c.root_x)
+        y: c.origin_y + to_screen_y(c, c.root_z)
+        scale: c.scale
+        hotspot_x: c.origin_x + c.ptr_x
+        hotspot_y: c.origin_y + c.ptr_y
+        has_grip: c.grab_active && c.grab_g > 0.02
+        grip_x: c.origin_x + to_screen_x(c, c.grab_x)
+        grip_y: c.origin_y + to_screen_y(c, c.grab_z)
+        grip_g: c.grab_g
+        grip_on: c.grab_on
+        active_clip: c.clip
+        is_sleeping: c.clip is .Sleep && !c.blend_active && !c.meow_active && !c.paw_active
+        is_sitting: c.clip is .Sit && !c.blend_active && !c.meow_active && !c.paw_active
+        is_lying: c.clip is .LieDown && !c.blend_active
+    }
+}

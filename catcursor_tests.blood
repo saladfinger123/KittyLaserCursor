@@ -1,0 +1,398 @@
+namespace catcursor
+
+test "preferences format and parse roundtrip" {
+    let p1 = Preferences { coat: .Orange, size: .Large }
+    let encoded = format_preferences(p1)
+    assert encoded == "orange\n116\n"
+    let decoded = parse_preferences(encoded)
+    assert decoded == p1
+
+    let p2 = parse_preferences("black\n55\n")
+    assert p2 == Preferences { coat: .Black, size: .Small }
+
+    let fallback = parse_preferences("unknown\n999\n")
+    assert fallback == Preferences { coat: .Black, size: .Medium }
+}
+
+test "cli run mode parsing" {
+    let empty: Vec<str> = []
+    assert parse_run_mode(empty) == .Normal
+
+    let restore: Vec<str> = ["--restore"]
+    assert parse_run_mode(restore) == .Restore
+
+    let bench: Vec<str> = ["--benchmark"]
+    assert parse_run_mode(bench) == .Benchmark
+
+    let chk: Vec<str> = ["--check-update"]
+    assert parse_run_mode(chk) == .CheckUpdate
+
+    let guard_ok: Vec<str> = ["--guard", "1234", "5678"]
+    assert parse_run_mode(guard_ok) == .Guard { parent: 1234, active: 5678 }
+
+    let guard_bad: Vec<str> = ["--guard", "not-a-num"]
+    assert parse_run_mode(guard_bad) == .Invalid
+}
+
+test "pose channel pack unpack roundtrip and mirror" {
+    let p = clip_idle(0.25)
+    let buf = Vec.filled<f64>(CHANNEL_COUNT, 0.0)
+    p.pack(mut buf.view_of_mut())
+    let p2 = Pose.rest()
+    p2.unpack(buf.view_of())
+    assert std.f64.abs(p.head.y - p2.head.y) < 1e-9
+    assert std.f64.abs(p.tail.curl_side - p2.tail.curl_side) < 1e-9
+
+    let m = p.mirror()
+    assert std.f64.abs(m.head.x + p.head.x) < 1e-9
+    assert std.f64.abs(m.leg_fl.x + p.leg_fr.x) < 1e-9
+}
+
+test "clip bank evaluates all 16 procedural clips cleanly" {
+    let bank = ClipBank.new()
+    let ids: [ClipId; 16] = [
+        .Idle, .Walk, .Run, .Sit, .Loading, .LieDown, .Sleep, .Wake,
+        .PawLeft, .PawRight, .PawBoth, .SpinFall, .Purr360, .Stretch, .Meow, .Roll
+    ]
+    for i in 0u64..16 {
+        let p = bank.eval(ids[i], 0.5, -0.7)
+        assert !p.head.y.is_nan()
+        assert !p.root.yaw.is_nan()
+    }
+    let sf = bank.eval(.SpinFall, 0.7, -0.7)
+    assert sf.eyes.dizzy > 0.5 && sf.fx.stars > 0.5
+    let pr = bank.eval(.Purr360, 0.5, -0.7)
+    assert pr.eyes.happy > 0.5 && pr.fx.hearts > 0.5 && pr.fx.purr > 0.5
+    let mw = bank.eval(.Meow, 0.4, -0.7)
+    assert mw.mouth_open > 0.3 && mw.fx.meow > 0.5
+}
+
+test "shake detector distinguishes hard shake and soft petting" {
+    let hard = ShakeDetector.new()
+    let t: f64 = 0.0
+    let kind = ShakeKind.None
+    for i in 0i32..7 {
+        let x: f64 = if (i & 1) == 0 { 400.0 } else { 540.0 }
+        let _ = hard.add(x, 400.0, t)
+        let rd = hard.read(t)
+        if rd.kind is .Hard { kind = .Hard }
+        t += 70.0
+    }
+    assert kind == .Hard
+
+    let soft = ShakeDetector.new()
+    let ts: f64 = 0.0
+    let soft_kind = ShakeKind.None
+    for i in 0i32..6 {
+        let x: f64 = if (i & 1) == 0 { 400.0 } else { 445.0 }
+        let _ = soft.add(x, 400.0, ts)
+        let rd = soft.read(ts)
+        if rd.kind is .Soft { soft_kind = .Soft }
+        ts += 180.0
+    }
+    assert soft_kind == .Soft
+}
+
+test "controller transitions idle to sit to lieDown to sleep and wakes on move" {
+    let ctrl = CatController.new(800.0, 500.0, 0.78)
+    ctrl.set_bounds(0.0, 0.0, 1920.0, 1080.0)
+    let t: f64 = 0.0
+    let dt: f64 = 1.0 / 60.0
+    // Settle for 1.5s -> Sit
+    for _ in 0i32..95 {
+        t += dt
+        let _ = ctrl.update(dt, t * 1000.0)
+    }
+    assert ctrl.clip is .Sit
+
+    // Continue quiet past 2.2s -> LieDown -> Sleep
+    for _ in 0i32..240 {
+        t += dt
+        let _ = ctrl.update(dt, t * 1000.0)
+    }
+    assert ctrl.clip is .Sleep
+
+    // Small move -> Wake
+    ctrl.pointer_move(812.0, 500.0, t * 1000.0)
+    t += dt
+    let _ = ctrl.update(dt, t * 1000.0)
+    assert ctrl.clip is .Wake
+}
+
+test "controller scroll triggers roll and meow opens mouth" {
+    let ctrl = CatController.new(600.0, 500.0, 1.0)
+    ctrl.set_bounds(0.0, 0.0, 1920.0, 1080.0)
+    ctrl.scroll(0.0, 360.0, 100.0)
+    let u1 = ctrl.update(1.0 / 60.0, 116.0)
+    assert u1.active_clip is .Roll
+
+    ctrl.meow(1.0)
+    let u2 = ctrl.update(1.0 / 60.0, 300.0)
+    assert u2.pose.fx.meow > 0.0 || ctrl.meow_active
+}
+
+test "yarn ball 3d carry roll and wall bounce" {
+    let yb = YarnBall.new()
+    yb.begin_drag(500.0, 400.0, 1.0, 0.0, 1920.0, 0.0, 1080.0)
+    assert yb.tail.len() == 15
+    yb.carry(540.0, yb.z + 20.0, 1.0 / 60.0)
+    assert std.f64.hypot(yb.vx, yb.vz) > 100.0
+    yb.release(1.0)
+    assert !yb.held
+    yb.step(1.0 / 60.0)
+    let ctr = yb.center()
+    assert !ctr.x.is_nan() && !ctr.y.is_nan()
+}
+
+test "fixed decimal formatters" {
+    assert format_fixed1(59.96) == "60.0"
+    assert format_fixed1(10.0) == "10.0"
+    assert format_fixed3(16.6667) == "16.667"
+    assert format_fixed3(0.004) == "0.004"
+}
+
+priv fn trace_pose(mut rg: RigRenderer, p: Pose) {
+    let sk = solve_skeleton(p)
+    build_ellipsoids(mut rg, mut sk, p, false)
+    project_supports(mut rg, 2)
+    build_sdf_fields(mut rg, 1.56, 2, sk, p)
+    trace_silhouette(mut rg, 0.0, 1)
+}
+
+priv fn silhouette_poses() -> Vec<Pose> {
+    let bank = ClipBank.new()
+    let ids: [ClipId; 8] = [.Idle, .Run, .Sleep, .PawBoth, .SpinFall, .Purr360, .Stretch, .Roll]
+    let out: Vec<Pose> = []
+    for i in 0u64..8 {
+        for k in 0u64..3 {
+            let p = bank.eval(ids[i], (k.to_f64() + 0.5) / 3.0, -0.7)
+            p.root.yaw += k.to_f64() * 2.0
+            out.push(p)
+        }
+    }
+    out
+}
+
+test "reused rig buffers trace the same silhouette as a fresh rig" {
+    let poses = silhouette_poses()
+    let warm = RigRenderer.new()
+    for i in 0..poses.len() { trace_pose(mut warm, poses[i]) }
+    for i in 0..poses.len() {
+        trace_pose(mut warm, poses[i])
+        let fresh = RigRenderer.new()
+        trace_pose(mut fresh, poses[i])
+        assert warm.contours.ends.len() >= 1
+        assert warm.contours.ends == fresh.contours.ends
+        assert warm.contours.pts == fresh.contours.pts
+    }
+}
+
+test "warm rig silhouette tracing does not touch the heap" {
+    let poses = silhouette_poses()
+    let rg = RigRenderer.new()
+    for i in 0..poses.len() { trace_pose(mut rg, poses[i]) }
+    let before = std.perf.heap_allocs()
+    for i in 0..poses.len() { trace_pose(mut rg, poses[i]) }
+    assert std.perf.heap_allocs() == before
+}
+
+test "clip evaluation and pose lerp do not touch the heap" {
+    let bank = ClipBank.new()
+    let before = std.perf.heap_allocs()
+    let a = bank.eval(.PawLeft, 0.4, 0.3)
+    let b = bank.eval(.SpinFall, 0.7, 0.3)
+    let m = Pose.lerp(a, b, 0.5)
+    assert std.perf.heap_allocs() == before
+    assert std.f64.abs(m.head.y - (a.head.y + b.head.y) * 0.5) < 1e-9
+}
+
+test "silhouette stays inside the cat window for every clip and heading" {
+    let bank = ClipBank.new()
+    let rg = RigRenderer.new()
+    let ids: [ClipId; 16] = [
+        .Idle, .Walk, .Run, .Sit, .Loading, .LieDown, .Sleep, .Wake,
+        .PawLeft, .PawRight, .PawBoth, .SpinFall, .Purr360, .Stretch, .Meow, .Roll
+    ]
+    let win = cat_window(1.0)
+    // The sticker halo and its antialiasing extend past the fur contour.
+    let halo = OUTLINE_ISO + 2.0
+    let room: f64 = 1e9
+    let points: u64 = 0
+    for i in 0u64..16 {
+        for k in 0u64..8 {
+            let p = bank.eval(ids[i], k.to_f64() / 7.0, 0.0)
+            p.root.yaw += k.to_f64() * 0.8
+            trace_pose(mut rg, p)
+            let n = rg.contours.pts.len()
+            let j: u64 = 0
+            while j < n {
+                let x = rg.contours.pts[j] + win.anchor_x.to_f64()
+                let y = rg.contours.pts[j + 1] + win.anchor_y.to_f64()
+                room = std.f64.min(room, std.f64.min(std.f64.min(x, win.w.to_f64() - x), std.f64.min(y, win.h.to_f64() - y)))
+                points += 1
+                j += 2
+            }
+        }
+    }
+    assert points > 5000
+    assert room > halo
+}
+
+test "in-place loop smoothing wraps around the seam" {
+    let p: [f64; 8] = [0.0, 0.0, 4.0, 0.0, 4.0, 4.0, 0.0, 4.0]
+    smooth_loop(mut p, 1)
+    let want: [f64; 8] = [1.0, 1.0, 3.0, 1.0, 3.0, 3.0, 1.0, 3.0]
+    for i in 0u64..8 { assert p[i] == want[i] }
+}
+
+test "yarn window holds the stretched tail at every size" {
+    let scales: [f64; 4] = [0.55, 1.1, 2.32, 3.48]
+    for si in 0u64..4 {
+        let sc = scales[si]
+        let yb = YarnBall.new()
+        yb.begin_drag(1400.0, 900.0, sc, 0.0, 2880.0, 0.0, 1800.0)
+        let win = yb.window()
+        for f in 0i32..240 {
+            let ang = f.to_f64() * 0.09
+            yb.carry(1400.0 + 700.0 * std.f64.sin(ang), 2400.0 + 1500.0 * std.f64.cos(ang * 1.3), 1.0 / 60.0)
+            yb.step(1.0 / 60.0)
+            let half = (yb.r * 0.135 + 5.0) * 0.5
+            for i in 0..yb.tail.len() {
+                let dx = yb.tail[i].x - yb.x
+                let dy = (yb.tail[i].y - yb.z) * SIN_ELEV - 1.5
+                assert std.f64.abs(dx) + half < win.anchor_x.to_f64()
+                assert dy - half > -win.anchor_y.to_f64()
+                assert dy + half < (win.h - win.anchor_y).to_f64()
+            }
+        }
+    }
+}
+
+test "yarn stays under the paws until it rolls clear of the cat" {
+    let yb = YarnBall.new()
+    yb.begin_drag(500.0, 400.0, 1.0, 0.0, 1920.0, 0.0, 1080.0)
+    let cat_y = yb.z * SIN_ELEV - 20.0
+    yb.update_tuck(false, 500.0, cat_y, 1.0)
+    assert yb.is_in_front(cat_y)
+    yb.update_tuck(true, 500.0, cat_y, 1.0)
+    assert !yb.is_in_front(cat_y)
+    yb.release(1.0)
+    yb.x += 40.0
+    yb.update_tuck(false, yb.x, yb.z * SIN_ELEV, 1.0)
+    assert yb.tucked
+    yb.x += 300.0
+    yb.update_tuck(false, 500.0, cat_y, 1.0)
+    assert yb.is_in_front(cat_y)
+    assert !yb.is_in_front(cat_y + 200.0)
+}
+
+test "pointer history and stroke log stay bounded and keep the newest samples" {
+    let ctrl = CatController.new(600.0, 500.0, 1.0)
+    ctrl.set_bounds(0.0, 0.0, 1920.0, 1080.0)
+    let x: f64 = 0.0
+    for i in 0i32..5000 {
+        x = if (i & 1) == 0 { 600.0 } else { 640.0 }
+        ctrl.pointer_move(x, 500.0, i.to_f64() * 4.0)
+        assert ctrl.hist.len() <= 400
+        assert ctrl.shake.strokes.len() <= 24
+    }
+    let last = ctrl.hist[ctrl.hist.len() - 1]
+    assert last.x == x && last.t == 4999.0 * 4.0
+    assert ctrl.hist.len() >= 200 && ctrl.shake.strokes.len() == 24
+}
+
+test "fast cursor flick causes visible lag then run chase and smooth catch-up" {
+    let ctrl = CatController.new(300.0, 500.0, 1.0)
+    ctrl.set_bounds(0.0, 0.0, 1920.0, 1080.0)
+    let dt: f64 = 1.0 / 60.0
+    let t: f64 = 0.0
+    for _ in 0i32..2 {
+        t += dt
+        ctrl.pointer_move(300.0, 500.0, t * 1000.0)
+        let _ = ctrl.update(dt, t * 1000.0)
+    }
+
+    // Fast 800 px flick over 0.15 s (9 frames at 60 Hz)
+    for i in 1i32..=9 {
+        t += dt
+        let px = 300.0 + 800.0 * (i.to_f64() / 9.0)
+        ctrl.pointer_move(px, 500.0, t * 1000.0)
+        let _ = ctrl.update(dt, t * 1000.0)
+    }
+    let wz = 500.0 / SIN_ELEV
+    let lag_at_flick_end = std.f64.hypot(1100.0 - ctrl.root_x, wz - ctrl.root_z) - ctrl.facts.reach
+    assert lag_at_flick_end > 400.0
+
+    // Cursor stops; cat accelerates into Run, chases, and settles without overshoot
+    let saw_run = false
+    for _ in 0i32..90 {
+        t += dt
+        let u = ctrl.update(dt, t * 1000.0)
+        assert !u.x.is_nan() && !u.y.is_nan()
+        assert ctrl.root_x <= 1100.0 - ctrl.facts.reach + 12.0
+        if ctrl.gait is .Run { saw_run = true }
+    }
+    let final_gap = std.f64.hypot(1100.0 - ctrl.root_x, wz - ctrl.root_z) - ctrl.facts.reach
+    assert saw_run
+    assert final_gap < 15.0
+    assert ctrl.chase_speed < 25.0
+}
+
+test "slow cursor movement stays close and responsive" {
+    let ctrl = CatController.new(500.0, 500.0, 1.0)
+    ctrl.set_bounds(0.0, 0.0, 1920.0, 1080.0)
+    let dt: f64 = 1.0 / 60.0
+    let t: f64 = 0.0
+    let px: f64 = 500.0
+    for _ in 0i32..60 {
+        t += dt
+        px += 2.0
+        ctrl.pointer_move(px, 500.0, t * 1000.0)
+        let _ = ctrl.update(dt, t * 1000.0)
+    }
+    let wz = 500.0 / SIN_ELEV
+    let gap = std.f64.hypot(px - ctrl.root_x, wz - ctrl.root_z) - ctrl.facts.reach
+    assert gap < 40.0
+    assert ctrl.gait is .Walk
+}
+
+test "semver parsing and comparison" {
+    assert parse_semver("v2.0.0") == .Some(SemVer { major: 2, minor: 0, patch: 0 })
+    assert parse_semver("2.1.3-beta.1") == .Some(SemVer { major: 2, minor: 1, patch: 3 })
+    assert parse_semver("V3.4") == .Some(SemVer { major: 3, minor: 4, patch: 0 })
+    assert parse_semver("invalid").is_none()
+
+    assert is_newer_version("v2.0.1", "2.0.0")
+    assert is_newer_version("v2.1.0", "2.0.9")
+    assert is_newer_version("v3.0.0", "2.9.9")
+    assert !is_newer_version("v2.0.0", "2.0.0")
+    assert !is_newer_version("v1.9.9", "2.0.0")
+}
+
+test "github release json selection by architecture and checksum parsing" {
+    let sample = "{\"tag_name\":\"v2.1.0\",\"html_url\":\"https://github.com/saladfinger123/KittyLaserCursor/releases/tag/v2.1.0\",\"body\":\"Fix lag and add auto-update\",\"draft\":false,\"prerelease\":false,\"assets\":[{\"name\":\"CatCursor-2.1.0-Setup-x64.exe\",\"browser_download_url\":\"https://github.com/saladfinger123/KittyLaserCursor/releases/download/v2.1.0/CatCursor-2.1.0-Setup-x64.exe\"},{\"name\":\"CatCursor-2.1.0-Setup-arm64.exe\",\"browser_download_url\":\"https://github.com/saladfinger123/KittyLaserCursor/releases/download/v2.1.0/CatCursor-2.1.0-Setup-arm64.exe\"},{\"name\":\"SHA256SUMS.txt\",\"browser_download_url\":\"https://github.com/saladfinger123/KittyLaserCursor/releases/download/v2.1.0/SHA256SUMS.txt\"}]}"
+
+    let r_arm = parse_github_release(sample, "arm64")
+    assert r_arm is .Some(info)
+        && info.tag == "v2.1.0"
+        && info.asset_name == "CatCursor-2.1.0-Setup-arm64.exe"
+        && info.sha256_url.ends_with("SHA256SUMS.txt")
+
+    let r_x64 = parse_github_release(sample, "x64")
+    assert r_x64 is .Some(info2) && info2.asset_name == "CatCursor-2.1.0-Setup-x64.exe"
+
+    // Untrusted HTTP or non-GitHub download host must be rejected.
+    let bad_host = "{\"tag_name\":\"v2.2.0\",\"draft\":false,\"prerelease\":false,\"assets\":[{\"name\":\"CatCursor-2.2.0-Setup-arm64.exe\",\"browser_download_url\":\"https://evil.example/Setup-arm64.exe\"}]}"
+    assert parse_github_release(bad_host, "arm64").is_none()
+
+    // Draft/prerelease must be ignored.
+    let pre = "{\"tag_name\":\"v2.2.0\",\"draft\":false,\"prerelease\":true,\"assets\":[{\"name\":\"CatCursor-2.2.0-Setup-arm64.exe\",\"browser_download_url\":\"https://github.com/saladfinger123/KittyLaserCursor/releases/download/v2.2.0/CatCursor-2.2.0-Setup-arm64.exe\"}]}"
+    assert parse_github_release(pre, "arm64").is_none()
+
+    let sums = "EA9A2B7B7734EBFB168ED1AC30A84CE8FA608082EA868EC50D54CF590A6AA881  CatCursor-2.1.0-Setup-arm64.exe\nd072f0b029a75ad266e92512ecb5a0b03041cc4005a5f01e35b8002eb1611611 *CatCursor-2.1.0-Setup-x64.exe\n"
+    let h_arm = find_expected_sha256(sums, "CatCursor-2.1.0-Setup-arm64.exe")
+    assert h_arm == .Some("ea9a2b7b7734ebfb168ed1ac30a84ce8fa608082ea868ec50d54cf590a6aa881")
+    let h_x64 = find_expected_sha256(sums, "CatCursor-2.1.0-Setup-x64.exe")
+    assert h_x64 == .Some("d072f0b029a75ad266e92512ecb5a0b03041cc4005a5f01e35b8002eb1611611")
+    assert find_expected_sha256(sums, "missing.exe").is_none()
+}

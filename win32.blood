@@ -1,0 +1,152 @@
+namespace catcursor
+
+pub const EVENT_NONE: i32 = 0
+pub const EVENT_MOUSE_MOVE: i32 = 1
+pub const EVENT_LEFT_DOWN: i32 = 2
+pub const EVENT_LEFT_UP: i32 = 3
+pub const EVENT_RIGHT_DOWN: i32 = 4
+pub const EVENT_MIDDLE_DOWN: i32 = 5
+pub const EVENT_WHEEL: i32 = 6
+pub const EVENT_DISPLAY_CHANGED: i32 = 7
+pub const EVENT_TRAY_RIGHT_CLICK: i32 = 8
+pub const EVENT_TRAY_DOUBLE_CLICK: i32 = 9
+pub const EVENT_TASKBAR_CREATED: i32 = 10
+pub const EVENT_QUIT: i32 = 11
+pub const EVENT_UPDATE_CHECK_DONE: i32 = 12
+pub const EVENT_UPDATE_DOWNLOAD_DONE: i32 = 13
+
+pub const MENU_NONE: i32 = 0
+pub const MENU_COAT_BLACK: i32 = 1
+pub const MENU_COAT_ORANGE: i32 = 2
+pub const MENU_TOGGLE_PAUSE: i32 = 3
+pub const MENU_EXIT: i32 = 4
+pub const MENU_MEOW: i32 = 5
+pub const MENU_TOGGLE_AUTOSTART: i32 = 6
+pub const MENU_CHECK_UPDATE: i32 = 7
+pub const MENU_SIZE_SMALL: i32 = 55
+pub const MENU_SIZE_MEDIUM: i32 = 78
+pub const MENU_SIZE_LARGE: i32 = 116
+
+pub const WAIT_TIMEOUT_OR_TIMER: i32 = 0
+pub const WAIT_GUARD_EXITED: i32 = 1
+pub const WAIT_INPUT_AVAILABLE: i32 = 2
+pub const WAIT_FAILED: i32 = -1
+
+@repr(C)
+@derive(Copy)
+pub struct WinPoint {
+    pub x: i32 = 0
+    pub y: i32 = 0
+}
+
+@repr(C)
+@derive(Copy)
+pub struct WinMonitor {
+    pub handle: u64 = 0
+    pub left: i32 = 0
+    pub top: i32 = 0
+    pub right: i32 = 1920
+    pub bottom: i32 = 1080
+    pub dpi: f64 = 1.0
+}
+
+@repr(C)
+@derive(Copy)
+pub struct WinEvent {
+    pub kind: i32 = 0
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub delta_x: i32 = 0
+    pub delta_y: i32 = 0
+}
+
+/// Thin FFI surface to Windows ARM64 / x64 Win32, Direct2D, Raw Input, and Tray APIs.
+extern service Win32 {
+    fn init_dpi_and_com() -> i32 = "win_init_dpi_and_com"
+    fn uninit_com() = "win_uninit_com"
+
+    fn acquire_single_instance() -> u64 = "win_acquire_single_instance"
+    fn close_handle(handle: u64) = "win_close_handle"
+
+    fn restore_cursor_scheme() -> i32 = "win_restore_cursor_scheme"
+    fn guard_wait(parent_handle: u64, active_handle: u64) -> i32 = "win_guard_wait"
+
+    fn laser_init() -> u64 = "win_laser_init"
+    fn laser_guard_handle(laser: u64) -> u64 = "win_laser_guard_handle"
+    fn laser_set(laser: u64, mode: i32) -> i32 = "win_laser_set"
+    fn laser_invalidate(laser: u64) = "win_laser_invalidate"
+    fn laser_destroy(laser: u64) = "win_laser_destroy"
+
+    fn windows_init(benchmark: i32) -> u64 = "win_windows_init"
+    fn windows_cat_hwnd(ctx: u64) -> u64 = "win_windows_cat_hwnd"
+    fn windows_yarn_hwnd(ctx: u64) -> u64 = "win_windows_yarn_hwnd"
+    fn set_pointer_capture(ctx: u64, on: i32) -> i32 = "win_set_pointer_capture"
+    fn windows_destroy(ctx: u64) = "win_windows_destroy"
+
+    fn pump_messages(ctx: u64, max_msgs: i32) -> i32 = "win_pump_messages"
+    fn pop_event(ctx: u64, mut out: WinEvent) -> i32 = "win_pop_event"
+
+    fn get_cursor_pos(mut out: WinPoint) -> i32 = "win_get_cursor_pos"
+    fn is_left_button_down() -> i32 = "win_is_left_button_down"
+    fn monitor_from_point(x: i32, y: i32, mut out: WinMonitor) -> i32 = "win_monitor_from_point"
+
+    fn layer_hide(hwnd: u64) = "win_layer_hide"
+    fn layer_order(hwnd: u64, other: u64, above: i32) = "win_layer_order"
+
+    fn tray_set_tip(ctx: u64, tip: [u8]) -> i32 = "win_tray_set_tip"
+    fn tray_readd(ctx: u64) -> i32 = "win_tray_readd"
+    fn show_context_menu(ctx: u64, is_orange: i32, size_px: i32, is_paused: i32, autostart_on: i32, version: [u8]) -> i32 = "win_show_context_menu"
+
+    fn arch_is_arm64() -> i32 = "win_arch_is_arm64"
+    fn autostart_get() -> i32 = "win_autostart_get"
+    fn autostart_set(enabled: i32) -> i32 = "win_autostart_set"
+
+    fn update_check_async(ctx: u64, owner: [u8], repo: [u8], manual: i32) -> i32 = "win_update_check_async"
+    fn update_result_len(ctx: u64) -> i32 = "win_update_result_len"
+    fn update_take_result(ctx: u64, mut buf: [u8]) -> i32 = "win_update_take_result"
+    fn update_download_async(ctx: u64, asset_url: [u8], asset_name: [u8], sha256_url: [u8]) -> i32 = "win_update_download_async"
+    fn update_download_path_len(ctx: u64) -> i32 = "win_update_download_path_len"
+    fn update_take_download_path(ctx: u64, mut buf: [u8]) -> i32 = "win_update_take_download_path"
+    fn http_get_sync(url: [u8], mut buf: [u8]) -> i32 = "win_http_get_sync"
+    fn launch_installer(exe_path: [u8]) -> i32 = "win_launch_installer"
+
+    fn timer_create() -> u64 = "win_timer_create"
+    fn timer_set_relative_100ns(timer: u64, due_100ns: i64) -> i32 = "win_timer_set_relative_100ns"
+    fn timer_cancel(timer: u64) = "win_timer_cancel"
+    fn wait_timer_or_input(ctx: u64, timer: u64, guard_handle: u64) -> i32 = "win_wait_timer_or_input"
+
+    fn show_error_box(title: [u8], msg: [u8]) = "win_show_error_box"
+    fn show_info_box(title: [u8], msg: [u8]) = "win_show_info_box"
+    fn ask_yes_no(title: [u8], msg: [u8]) -> i32 = "win_ask_yes_no"
+    fn open_url(url: [u8]) -> i32 = "win_open_url"
+
+    // Direct2D offscreen vector canvas for per-pixel alpha layered windows.
+    fn d2d_create() -> u64 = "d2d_create"
+    fn d2d_destroy(canvas: u64) = "d2d_destroy"
+    fn d2d_begin(canvas: u64, width: i32, height: i32) -> i32 = "d2d_begin"
+    fn d2d_end_present(canvas: u64, hwnd: u64, x: i32, y: i32, alpha: i32, show_window: i32) -> i32 = "d2d_end_present"
+
+    fn d2d_save(canvas: u64) = "d2d_save"
+    fn d2d_restore(canvas: u64) = "d2d_restore"
+    fn d2d_translate(canvas: u64, tx: f64, ty: f64) = "d2d_translate"
+    fn d2d_scale(canvas: u64, sx: f64, sy: f64) = "d2d_scale"
+    fn d2d_rotate(canvas: u64, rad: f64) = "d2d_rotate"
+    fn d2d_transform(canvas: u64, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) = "d2d_transform"
+    fn d2d_set_alpha(canvas: u64, alpha: f64) = "d2d_set_alpha"
+    fn d2d_get_alpha(canvas: u64) -> f64 = "d2d_get_alpha"
+
+    fn d2d_path_begin(canvas: u64) = "d2d_path_begin"
+    fn d2d_move_to(canvas: u64, x: f64, y: f64) = "d2d_move_to"
+    fn d2d_line_to(canvas: u64, x: f64, y: f64) = "d2d_line_to"
+    fn d2d_quad_to(canvas: u64, cpx: f64, cpy: f64, x: f64, y: f64) = "d2d_quad_to"
+    fn d2d_bezier_to(canvas: u64, c1x: f64, c1y: f64, c2x: f64, c2y: f64, x: f64, y: f64) = "d2d_bezier_to"
+    fn d2d_arc(canvas: u64, cx: f64, cy: f64, r: f64, a0: f64, a1: f64) = "d2d_arc"
+    fn d2d_ellipse(canvas: u64, cx: f64, cy: f64, rx: f64, ry: f64) = "d2d_ellipse"
+    fn d2d_close_path(canvas: u64) = "d2d_close_path"
+    fn d2d_polygon(canvas: u64, xy: [f64]) = "d2d_polygon"
+    fn d2d_smooth_loop(canvas: u64, xy: [f64]) = "d2d_smooth_loop"
+
+    fn d2d_fill(canvas: u64, rgb: u32, alpha: f64, evenodd: i32) = "d2d_fill"
+    fn d2d_stroke(canvas: u64, rgb: u32, alpha: f64, width: f64) = "d2d_stroke"
+    fn d2d_clip(canvas: u64, evenodd: i32) = "d2d_clip"
+}

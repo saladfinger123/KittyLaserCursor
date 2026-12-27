@@ -1,0 +1,9 @@
+.blood/
+dist/
+generated/
+tools/node_modules/
+benchmark.txt
+*.res
+*.obj
+*.pdb
+*.exe

@@ -1,0 +1,2570 @@
+namespace catcursor
+
+const PART_BODY: i32 = 0
+const PART_TAIL: i32 = 5
+const PART_SKULL: i32 = 6
+const PART_EAR_L: i32 = 7
+const PART_EAR_R: i32 = 8
+
+const MAX_ELLIPSOIDS: u64 = 220
+const SUP_N: u64 = 48
+const SDF_MARGIN: f64 = 7.0
+const SDF_INF: f64 = 30.0
+const INV_SQRT2: f64 = 0.707_106_781_186_547_6
+
+const COL_INK: u32 = 0x050505
+const COL_STICKER: u32 = 0xF6F6F3
+const COL_RIM_BLACK: u32 = 0x414141
+const COL_AMBER: u32 = 0xEAB73C
+const COL_GREY: u32 = 0x8D8D8D
+const COL_ORANGE_FUR: u32 = 0xEE8E35
+const COL_ORANGE_RIM: u32 = 0xB4520F
+const COL_ORANGE_EYE: u32 = 0xFFF3D6
+const COL_ORANGE_LID: u32 = 0x4A1F06
+const COL_ORANGE_PUPIL: u32 = 0x1D0D04
+const COL_ORANGE_STRIPE: u32 = 0xC55F14
+const COL_MOUTH_BLACK: u32 = 0xA32A38
+const COL_MOUTH_ORANGE: u32 = 0x6B1420
+const COL_TONGUE: u32 = 0xF2878C
+const COL_WHITE: u32 = 0xFFFFFF
+
+const SKULL_X: f64 = 26.0
+const SKULL_Y: f64 = 20.0
+const SKULL_Z: f64 = 21.5
+const HEAD_SCALE: f64 = 0.8
+const HEAD_PULL: f64 = 0.85
+const THIGH_LEN: f64 = 11.5
+const SHIN_LEN: f64 = 11.0
+const UPPER_LEN: f64 = 10.5
+const FORE_LEN: f64 = 10.5
+const TAIL_N: u64 = 12
+const TAIL_LEN: f64 = 52.0
+const TAIL_R0: f64 = 4.5
+const TAIL_R1: f64 = 1.7
+const OUTLINE_ISO: f64 = 3.1
+const EYE_AZ: f64 = 0.485
+const EYE_EL: f64 = 0.12
+const EYE_R: f64 = 5.6
+const EYE_W: f64 = 1.5
+const EAR_TIP_X: f64 = 15.5
+const EAR_TIP_Y: f64 = 41.0
+const EAR_TIP_Z: f64 = -2.5
+const EAR_H: f64 = 25.0
+
+priv fn v3(x: f64, y: f64, z: f64) -> Vec3 { Vec3 { x, y, z } }
+priv fn v3_add(a: Vec3, b: Vec3, s: f64) -> Vec3 { v3(a.x + b.x * s, a.y + b.y * s, a.z + b.z * s) }
+priv fn v3_sub(a: Vec3, b: Vec3) -> Vec3 { v3(a.x - b.x, a.y - b.y, a.z - b.z) }
+priv fn v3_dot(a: Vec3, b: Vec3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+priv fn v3_len(a: Vec3) -> f64 { std.f64.sqrt(a.x * a.x + a.y * a.y + a.z * a.z) }
+priv fn v3_nrm(a: Vec3, fb: Vec3) -> Vec3 {
+    let l = v3_len(a)
+    if l > 1e-6 { v3(a.x / l, a.y / l, a.z / l) } else { fb }
+}
+priv fn v3_lerp(a: Vec3, b: Vec3, t: f64) -> Vec3 { v3(mix(a.x, b.x, t), mix(a.y, b.y, t), mix(a.z, b.z, t)) }
+priv fn v3_cross(a: Vec3, b: Vec3) -> Vec3 {
+    v3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
+priv fn v3_bez(a: Vec3, b: Vec3, c: Vec3, t: f64) -> Vec3 {
+    let e = 1.0 - t
+    let i = e * e
+    let r = 2.0 * e * t
+    let t2 = t * t
+    v3(a.x * i + b.x * r + c.x * t2, a.y * i + b.y * r + c.y * t2, a.z * i + b.z * r + c.z * t2)
+}
+priv fn v3_rot(v: Vec3, axis: Vec3, ang: f64) -> Vec3 {
+    let c = std.f64.cos(ang)
+    let s = std.f64.sin(ang)
+    let d = v3_dot(v, axis) * (1.0 - c)
+    let cr = v3_cross(axis, v)
+    v3(v.x * c + cr.x * s + axis.x * d, v.y * c + cr.y * s + axis.y * d, v.z * c + cr.z * s + axis.z * d)
+}
+
+@derive(Copy)
+pub struct ProjPt {
+    pub x: f64
+    pub y: f64
+    pub depth: f64
+}
+
+priv fn project3(p: Vec3) -> ProjPt {
+    ProjPt {
+        x: p.x
+        y: p.z * SIN_ELEV - p.y * COS_ELEV
+        depth: p.z * COS_ELEV + p.y * SIN_ELEV
+    }
+}
+
+priv struct RootXform {
+    rx: f64
+    ry: f64
+    rz: f64
+    pivot_y: f64
+    sq: f64
+    kx: f64
+    lift: f64
+    cy: f64
+    sy: f64
+    cp: f64
+    sp: f64
+    cr: f64
+    sr: f64
+}
+
+priv fn make_root_xform(r: RootPose) -> RootXform {
+    let sq = clamp_f64(r.squash, 0.4, 2.0)
+    RootXform {
+        rx: r.x
+        ry: r.y
+        rz: r.z
+        pivot_y: r.pivot_y
+        sq: sq
+        kx: 1.0 / std.f64.sqrt(sq)
+        lift: 0.0
+        cy: std.f64.cos(r.yaw)
+        sy: std.f64.sin(r.yaw)
+        cp: std.f64.cos(r.pitch)
+        sp: std.f64.sin(r.pitch)
+        cr: std.f64.cos(r.roll)
+        sr: std.f64.sin(r.roll)
+    }
+}
+
+priv fn xf_rot(xf: RootXform, px: f64, py: f64, pz: f64) -> Vec3 {
+    let j = px * xf.cr - py * xf.sr
+    let w = px * xf.sr + py * xf.cr
+    let y = w * xf.cp - pz * xf.sp
+    let n = w * xf.sp + pz * xf.cp
+    v3(j * xf.cy + n * xf.sy, y, -j * xf.sy + n * xf.cy)
+}
+
+priv fn xf_dir(xf: RootXform, p: Vec3) -> Vec3 { xf_rot(xf, p.x, p.y, p.z) }
+priv fn xf_vec(xf: RootXform, p: Vec3) -> Vec3 { xf_rot(xf, p.x * xf.kx, p.y * xf.sq, p.z * xf.kx) }
+priv fn xf_pt(xf: RootXform, p: Vec3) -> Vec3 {
+    let d = xf_rot(xf, p.x * xf.kx, p.y * xf.sq - xf.pivot_y, p.z * xf.kx)
+    v3(d.x + xf.rx, d.y + xf.pivot_y + xf.ry + xf.lift, d.z + xf.rz)
+}
+
+priv struct SolvedLeg {
+    hip: Vec3
+    knee: Vec3
+    paw: Vec3
+    foot: Vec3
+    dir: Vec3
+    side: f64
+    front: bool
+}
+
+priv struct Skeleton {
+    xf: RootXform
+    pelvis: Vec3
+    chest: Vec3
+    mid: Vec3
+    neck_ctl: Vec3
+    back: Vec3
+    up: f64
+    sl: f64
+    head: Vec3
+    hx: Vec3
+    hy: Vec3
+    hz: Vec3
+    ear_l_tip: Vec3
+    ear_r_tip: Vec3
+    leg_fl: SolvedLeg
+    leg_fr: SolvedLeg
+    leg_bl: SolvedLeg
+    leg_br: SolvedLeg
+    tail: [Vec3; 13]
+    chest_at: u64
+}
+
+priv fn head_pt(sk: Skeleton, x: f64, y: f64, z: f64) -> Vec3 {
+    v3(
+        sk.head.x + sk.hx.x * x + sk.hy.x * y + sk.hz.x * z,
+        sk.head.y + sk.hx.y * x + sk.hy.y * y + sk.hz.y * z,
+        sk.head.z + sk.hx.z * x + sk.hy.z * y + sk.hz.z * z
+    )
+}
+
+priv fn tail_radius(idx_f: f64) -> f64 {
+    mix(TAIL_R0, TAIL_R1, std.f64.pow(idx_f / TAIL_N.to_f64(), 0.9))
+}
+
+priv fn ear_shape_curve(e: f64, r: f64, v: f64) -> f64 {
+    let u = std.f64.min(e / 34.0, 1.0)
+    r * std.f64.pow(1.0 - std.f64.pow(1.0 - u, v), 0.86)
+}
+
+@derive(Copy)
+priv struct EarSlice {
+    x: f64
+    y: f64
+    z: f64
+    hw: f64
+    th: f64
+    a: f64
+    b: f64
+}
+
+priv fn ear_slice(side: f64, ear: EarPose, v: f64) -> EarSlice {
+    let o = 1.0 + ear_shape_curve(v, 10.4, 1.9)
+    let i = 1.0 + ear_shape_curve(v, 12.5, 1.6)
+    let th = 1.0 + ear_shape_curve(v, 9.5, 1.5)
+    let bend = smoothstep(-34.0, -10.0, -v)
+    let px = EAR_TIP_X + (o - i) * 0.5
+    let py = EAR_TIP_Y - v
+    let pz = EAR_TIP_Z + 0.06 * v
+    let y = -ear.pitch * bend
+    let p = -ear.splay * bend
+    let dx = px - 15.0
+    let dy = py - 13.0
+    let dz = pz + 2.0
+    let cy = std.f64.cos(y)
+    let sy = std.f64.sin(y)
+    let w1 = dy * cy - dz * sy
+    dz = dy * sy + dz * cy
+    dy = w1
+    let cp = std.f64.cos(p)
+    let sp = std.f64.sin(p)
+    let w2 = dx * cp - dy * sp
+    dy = dx * sp + dy * cp
+    dx = w2
+    EarSlice {
+        x: side * (15.0 + dx)
+        y: 13.0 + dy
+        z: -2.0 + dz
+        hw: (o + i) * 0.5
+        th: th
+        a: y
+        b: side * p
+    }
+}
+
+priv fn solve_two_bone(hip: Vec3, target: Vec3, l1_in: f64, l2_in: f64, pole: Vec3) -> (Vec3, Vec3) {
+    let l1 = l1_in
+    let l2 = l2_in
+    let diff = v3_sub(target, hip)
+    let dist = v3_len(diff)
+    let max_r = (l1 + l2) * 0.985
+    let paw = target
+    if dist > max_r {
+        let j = std.f64.min(dist / max_r, 1.7)
+        l1 *= j
+        l2 *= j
+        if dist > max_r * 1.7 {
+            paw = v3_add(hip, diff, max_r * 1.7 / dist)
+            diff = v3_sub(paw, hip)
+            dist = max_r * 1.7
+        }
+    }
+    let w = v3_nrm(diff, v3(0.0, -1.0, 0.0))
+    let c = std.f64.max(dist, std.f64.abs(l1 - l2) + 0.5)
+    let y = v3_add(pole, w, -v3_dot(pole, w))
+    if v3_len(y) < 0.05 {
+        y = v3_add(v3(0.0, 1.0, 0.0), w, -w.y)
+    }
+    y = v3_nrm(y, v3(0.0, 1.0, 0.0))
+    let p = clamp_f64((l1 * l1 - l2 * l2 + c * c) / (2.0 * c), -l1, l1)
+    let d = std.f64.sqrt(std.f64.max(0.0, l1 * l1 - p * p))
+    (v3_add(v3_add(hip, w, p), y, d), paw)
+}
+
+priv fn socket_pos(base: Vec3, c_ax: Vec3, w_ax: Vec3, side: f64, lat: f64, drop: f64, fwd: f64, roll: f64) -> Vec3 {
+    let cr = std.f64.cos(roll)
+    let sr = std.f64.sin(roll)
+    let zq = side * lat
+    let iv = -drop
+    let vv = zq * cr - iv * sr
+    let bv = zq * sr + iv * cr
+    v3_add(v3_add(v3(base.x, base.y + bv, base.z), c_ax, vv), w_ax, fwd)
+}
+
+priv fn solve_one_leg(
+    xf: RootXform,
+    pelvis: Vec3,
+    chest: Vec3,
+    w_ax: Vec3,
+    c_ax: Vec3,
+    up: f64,
+    chest_roll: f64,
+    pelvis_roll: f64,
+    side: f64,
+    front: bool,
+    leg: LegPose
+) -> SolvedLeg {
+    let hip = if front {
+        socket_pos(chest, c_ax, w_ax, side, 8.6, 5.0 + up, 1.0 + 9.5 * up, chest_roll)
+    } else {
+        socket_pos(pelvis, c_ax, w_ax, side, 9.2 + 2.0 * up, 5.0 - 4.0 * up, 2.5 * up, pelvis_roll)
+    }
+    let lift_w = smoothstep(4.0, 16.0, leg.y)
+    let curl = clamp_f64(leg.curl, 0.0, 1.0)
+    let wq = v3_nrm(v3_add(v3(0.1 * side, 0.0, 1.0), w_ax, 0.6), v3(0.0, 0.0, 1.0))
+    let target = v3(leg.x, leg.y + 4.6, leg.z)
+    let iv = v3_nrm(v3_sub(target, hip), v3(0.0, -1.0, 0.0))
+    let vv = v3_cross(iv, c_ax)
+    let bv = if front { -1.0 } else { 1.0 }
+    let d_ic = v3_dot(iv, c_ax)
+    let pole_base = v3(vv.x * bv, vv.y * bv, vv.z * bv)
+    let pole = v3_add(v3_add(pole_base, if front { v3(0.0, 1.0, 0.0) } else { w_ax }, 0.7 * bv * d_ic * d_ic), c_ax, 0.28 * side)
+    let ik = if front {
+        solve_two_bone(hip, target, UPPER_LEN, FORE_LEN, pole)
+    } else {
+        solve_two_bone(hip, target, THIGH_LEN, SHIN_LEN, pole)
+    }
+    let knee = ik.0
+    let paw = ik.1
+    let vo = v3_nrm(v3_add(v3_nrm(v3_sub(paw, knee), v3(0.0, -1.0, 0.0)), w_ax, if front { 0.9 } else { 0.0 }), wq)
+    let qo = v3_nrm(v3_lerp(wq, vo, lift_w * 0.85), wq)
+    qo = v3_nrm(v3_lerp(qo, v3(0.0, -1.0, -0.25), curl * 0.8), wq)
+    let oo = v3_add(paw, qo, 1.8)
+    oo.y -= 0.2
+    SolvedLeg {
+        hip: xf_pt(xf, hip)
+        knee: xf_pt(xf, knee)
+        paw: xf_pt(xf, paw)
+        foot: xf_pt(xf, oo)
+        dir: qo
+        side: side
+        front: front
+    }
+}
+
+priv fn rot_euler_xyz(x: f64, y: f64, z: f64, cy: f64, sy: f64, cp: f64, sp: f64, cr: f64, sr: f64) -> Vec3 {
+    let av = x * cr - y * sr
+    let uv = x * sr + y * cr
+    let fv = uv * cp - z * sp
+    let dv = uv * sp + z * cp
+    v3(av * cy + dv * sy, fv, -av * sy + dv * cy)
+}
+
+priv fn solve_skeleton(p: Pose) -> Skeleton {
+    let xf = make_root_xform(p.root)
+    let a = v3(p.pelvis.x, p.pelvis.y, p.pelvis.z)
+    let e = v3(p.chest.x, p.chest.y, p.chest.z)
+    let diff = v3_sub(e, a)
+    let spine_dir = v3_nrm(diff, v3(0.0, 0.0, 1.0))
+    let sl = v3_len(diff)
+    let up = smoothstep(0.05, 0.85, spine_dir.y)
+    let w_ax = v3_nrm(v3(diff.x, 0.0, std.f64.max(diff.z, -6.0) + 9.0 + 6.0 * up), v3(0.0, 0.0, 1.0))
+    let c_ax = v3(w_ax.z, 0.0, -w_ax.x)
+
+    let back_local = v3(-w_ax.x * up, 1.0 - up, -w_ax.z * up)
+    back_local = v3_nrm(v3_add(back_local, spine_dir, -v3_dot(back_local, spine_dir)), v3(0.0, 1.0, 0.0))
+    let arch = clamp_f64(1.5 + (28.0 - sl) * 0.35, -2.0, 7.0)
+    let mid_local = v3_add(v3_lerp(a, e, 0.5), back_local, arch)
+
+    let min_body_y = std.f64.min(xf_pt(xf, a).y - p.root.y, xf_pt(xf, e).y - p.root.y)
+    xf.lift = std.f64.max(0.0, 8.0 - min_body_y)
+
+    let cy = std.f64.cos(p.head.yaw)
+    let sy = std.f64.sin(p.head.yaw)
+    let cp = std.f64.cos(p.head.pitch)
+    let sp = std.f64.sin(p.head.pitch)
+    let cr = std.f64.cos(p.head.roll)
+    let sr = std.f64.sin(p.head.roll)
+    let hx = xf_vec(xf, rot_euler_xyz(HEAD_SCALE, 0.0, 0.0, cy, sy, cp, sp, cr, sr))
+    let hy = xf_vec(xf, rot_euler_xyz(0.0, HEAD_SCALE, 0.0, cy, sy, cp, sp, cr, sr))
+    let hz = xf_vec(xf, rot_euler_xyz(0.0, 0.0, HEAD_SCALE, cy, sy, cp, sp, cr, sr))
+    let head_pos = xf_pt(xf, v3_lerp(e, v3(p.head.x, p.head.y, p.head.z), HEAD_PULL))
+    let skull_clear = std.f64.sqrt(hx.y * SKULL_X * hx.y * SKULL_X + hy.y * SKULL_Y * hy.y * SKULL_Y + hz.y * SKULL_Z * hz.y * SKULL_Z)
+    head_pos.y += std.f64.max(0.0, skull_clear - (head_pos.y - p.root.y))
+
+    let leg_fl = solve_one_leg(xf, a, e, w_ax, c_ax, up, p.chest.roll, p.pelvis.roll, 1.0, true, p.leg_fl)
+    let leg_fr = solve_one_leg(xf, a, e, w_ax, c_ax, up, p.chest.roll, p.pelvis.roll, -1.0, true, p.leg_fr)
+    let leg_bl = solve_one_leg(xf, a, e, w_ax, c_ax, up, p.chest.roll, p.pelvis.roll, 1.0, false, p.leg_bl)
+    let leg_br = solve_one_leg(xf, a, e, w_ax, c_ax, up, p.chest.roll, p.pelvis.roll, -1.0, false, p.leg_br)
+
+    // 12-segment ground-aware tail chain.
+    let seg_len = TAIL_LEN / TAIL_N.to_f64()
+    let ta = p.tail
+    let s_dir = v3(-w_ax.x * std.f64.cos(ta.lift), std.f64.sin(ta.lift), -w_ax.z * std.f64.cos(ta.lift))
+    let q_up = v3(w_ax.x * std.f64.sin(ta.lift), std.f64.cos(ta.lift), w_ax.z * std.f64.sin(ta.lift))
+    s_dir = v3_rot(s_dir, v3(0.0, 1.0, 0.0), -ta.side)
+    q_up = v3_rot(q_up, v3(0.0, 1.0, 0.0), -ta.side)
+    let root_t = v3_add(v3_add(v3_add(a, spine_dir, -9.0 - up), w_ax, -3.0 - 7.0 * up), back_local, 3.0 * (1.0 - up))
+    s_dir = xf_dir(xf, s_dir)
+    q_up = xf_dir(xf, q_up)
+
+    let tail_pts: [Vec3; 13] = [Vec3 {}; 13]
+    let t0 = xf_pt(xf, root_t)
+    let ground_w = clamp_f64(ta.ground, 0.0, 1.0)
+    if ground_w > 0.0 {
+        t0.y = std.f64.max(t0.y, mix(t0.y, p.root.y + tail_radius(0.0), ground_w))
+    }
+    tail_pts[0] = t0
+
+    let d_init = xf_dir(xf, v3_rot(v3(-w_ax.x, 0.0, -w_ax.z), v3(0.0, 1.0, 0.0), -ta.side))
+    let d_init_l = std.f64.hypot(d_init.x, d_init.z)
+    let ca_x = if d_init_l > 0.05 { d_init.x / d_init_l } else { 0.0 }
+    let ca_z = if d_init_l > 0.05 { d_init.z / d_init_l } else { 1.0 }
+    let prev_wave: f64 = 0.0
+
+    for idx in 1..=TAIL_N {
+        let side_ax = v3_cross(q_up, s_dir)
+        let frac_i = idx.to_f64() / TAIL_N.to_f64()
+        let wave_v = ta.wave * std.f64.sin(ta.phase - 3.6 * frac_i) * (0.15 + 0.85 * frac_i)
+        let uv = ta.curl_side / TAIL_N.to_f64() + (wave_v - prev_wave)
+        let cu = ta.curl_up / TAIL_N.to_f64()
+        prev_wave = wave_v
+        let dv = v3_nrm(v3_add(s_dir, side_ax, -std.f64.tan(clamp_f64(uv, -1.2, 1.2))), s_dir)
+        let wq = v3_add(v3(dv.x * std.f64.cos(cu), dv.y * std.f64.cos(cu), dv.z * std.f64.cos(cu)), q_up, std.f64.sin(cu))
+        q_up = v3_nrm(v3_add(q_up, dv, -std.f64.sin(cu) / std.f64.max(0.2, std.f64.cos(cu))), q_up)
+        s_dir = v3_nrm(wq, s_dir)
+        q_up = v3_nrm(v3_add(q_up, s_dir, -v3_dot(q_up, s_dir)), q_up)
+
+        let prev_pt = tail_pts[idx - 1]
+        let cur_pt = v3_add(prev_pt, s_dir, seg_len)
+        let min_y = p.root.y + tail_radius(idx.to_f64())
+        if ground_w > 0.0 && cur_pt.y < min_y {
+            let orig_pt = cur_pt
+            let orig_q = q_up
+            let ao = std.f64.min(1.0, (min_y - cur_pt.y) / seg_len)
+            let vo = mix(cur_pt.y, min_y, ground_w)
+            let qo = clamp_f64(vo - prev_pt.y, -seg_len, seg_len)
+            let oo = std.f64.sqrt(std.f64.max(0.05, seg_len * seg_len - qo * qo))
+            let io = std.f64.max(0.0, 0.45 - (s_dir.x * ca_x + s_dir.z * ca_z))
+            let to_x = s_dir.x + ca_x * io
+            let to_z = s_dir.z + ca_z * io
+            let go = std.f64.hypot(to_x, to_z)
+            if go > 1e-6 { to_x /= go; to_z /= go }
+            cur_pt = v3(prev_pt.x + to_x * oo, vo, prev_pt.z + to_z * oo)
+            s_dir = v3_nrm(v3_sub(cur_pt, prev_pt), s_dir)
+            q_up = v3_add(q_up, v3(0.0, 1.0, 0.0), 3.0 * ao * ground_w)
+            q_up = v3_nrm(v3_add(q_up, s_dir, -v3_dot(q_up, s_dir)), v3(0.0, 1.0, 0.0))
+            if ground_w < 1.0 {
+                cur_pt = v3_lerp(orig_pt, cur_pt, ground_w)
+                s_dir = v3_nrm(v3_sub(cur_pt, prev_pt), s_dir)
+                q_up = v3_lerp(orig_q, q_up, ground_w)
+                q_up = v3_nrm(v3_add(q_up, s_dir, -v3_dot(q_up, s_dir)), orig_q)
+            }
+        }
+        let sh = std.f64.hypot(s_dir.x, s_dir.z)
+        let nx = ca_x * (1.0 - sh) + s_dir.x
+        let nz = ca_z * (1.0 - sh) + s_dir.z
+        let nl = std.f64.hypot(nx, nz)
+        if nl > 1e-6 { ca_x = nx / nl; ca_z = nz / nl }
+        tail_pts[idx] = cur_pt
+    }
+
+    let neck_local = v3_add(e, spine_dir, 6.0)
+    let el0 = ear_slice(1.0, p.ear_l, 0.0)
+    let er0 = ear_slice(-1.0, p.ear_r, 0.0)
+    let ear_l_tip = v3(
+        head_pos.x + hx.x * el0.x + hy.x * el0.y + hz.x * el0.z,
+        head_pos.y + hx.y * el0.x + hy.y * el0.y + hz.y * el0.z,
+        head_pos.z + hx.z * el0.x + hy.z * el0.y + hz.z * el0.z
+    )
+    let ear_r_tip = v3(
+        head_pos.x + hx.x * er0.x + hy.x * er0.y + hz.x * er0.z,
+        head_pos.y + hx.y * er0.x + hy.y * er0.y + hz.y * er0.z,
+        head_pos.z + hx.z * er0.x + hy.z * er0.y + hz.z * er0.z
+    )
+
+    Skeleton {
+        xf: xf
+        pelvis: xf_pt(xf, a)
+        chest: xf_pt(xf, e)
+        mid: xf_pt(xf, mid_local)
+        neck_ctl: xf_pt(xf, neck_local)
+        back: xf_dir(xf, back_local)
+        up: up
+        sl: sl
+        head: head_pos
+        hx: hx
+        hy: hy
+        hz: hz
+        ear_l_tip: ear_l_tip
+        ear_r_tip: ear_r_tip
+        leg_fl: move leg_fl
+        leg_fr: move leg_fr
+        leg_bl: move leg_bl
+        leg_br: move leg_br
+        tail: tail_pts
+        chest_at: 0
+    }
+}
+
+@derive(Copy)
+priv struct ChainRange {
+    part: i32
+    a: u64
+    b: u64
+    rim: i32
+}
+
+/// Closed polylines stored back to back as `x0 y0 x1 y1 ..`; loop `i` ends at `ends[i]`.
+pub struct ContourSet {
+    pub pts: Vec<f64>
+    pub ends: Vec<u64>
+}
+
+/// Reusable run/outline buffers for tabby stripe bands.
+pub struct BandScratch {
+    pub run: Vec<BandPt>
+    pub arc_l: Vec<f64>
+    pub side_a: Vec<Vec2>
+    pub side_b: Vec<Vec2>
+}
+
+/// Reusable per-point buffers for rim shading (two weight buffers swap roles between passes).
+pub struct RimScratch {
+    pub w: Vec<f64>
+    pub tmp: Vec<f64>
+    pub nx: Vec<f64>
+    pub ny: Vec<f64>
+}
+
+/// Reusable SDF & ellipsoid workspace so per-frame rendering avoids heap churn.
+pub struct RigRenderer {
+    pub count: u64
+    pub chains: Vec<ChainRange>
+    pub part: Vec<i32>
+    pub ey: Vec<f64>
+    pub vx: Vec<f64>
+    pub vy: Vec<f64>
+    pub vz: Vec<f64>
+    pub rad2: Vec<f64>
+    pub rad_avg: Vec<f64>
+    pub sxx: Vec<f64>
+    pub sxy: Vec<f64>
+    pub syy: Vec<f64>
+    pub mxd: Vec<f64>
+    pub myd: Vec<f64>
+    pub inv_xx: Vec<f64>
+    pub inv_xy: Vec<f64>
+    pub inv_yy: Vec<f64>
+    pub wv: Vec<f64>
+    pub hv: Vec<f64>
+    pub z_rem: Vec<f64>
+    pub sh_x: Vec<f64>
+    pub sh_z: Vec<f64>
+    pub sh_xx: Vec<f64>
+    pub sh_xz: Vec<f64>
+    pub sh_zz: Vec<f64>
+    pub sh_r: Vec<f64>
+
+    pub dir_c: Vec<f64>
+    pub dir_s: Vec<f64>
+    pub sup_x: Vec<f64>
+    pub sup_y: Vec<f64>
+    pub sup_h: Vec<f64>
+    pub sup_k: Vec<f64>
+
+    pub gw: u64
+    pub gh: u64
+    pub gx: f64
+    pub gy: f64
+    pub gs: f64
+    pub grid_cap: u64
+    pub parts_sdf: Vec<f64>
+    pub sum_sdf: Vec<f64>
+    pub copy_sdf: Vec<f64>
+    pub tmp_sdf: Vec<f64>
+    pub edges: Vec<i32>
+    pub contours: ContourSet
+    pub band: BandScratch
+    pub rim: RimScratch
+}
+
+pub fn RigRenderer.new() -> RigRenderer {
+    let dc = Vec.filled<f64>(SUP_N, 0.0)
+    let ds = Vec.filled<f64>(SUP_N, 0.0)
+    for i in 0..SUP_N {
+        let ang = i.to_f64() / SUP_N.to_f64() * std.f64.TAU
+        dc[i] = std.f64.cos(ang)
+        ds[i] = std.f64.sin(ang)
+    }
+    RigRenderer {
+        count: 0
+        chains: Vec.with_capacity(16)
+        part: Vec.filled<i32>(MAX_ELLIPSOIDS, 0)
+        ey: Vec.filled<f64>(MAX_ELLIPSOIDS, 0.0)
+        vx: Vec.filled<f64>(MAX_ELLIPSOIDS, 0.0)
+        vy: Vec.filled<f64>(MAX_ELLIPSOIDS, 0.0)
+        vz: Vec.filled<f64>(MAX_ELLIPSOIDS, 0.0)
+        rad2: Vec.filled<f64>(MAX_ELLIPSOIDS, 0.0)
+        rad_avg: Vec.filled<f64>(MAX_ELLIPSOIDS, 0.0)
+        sxx: Vec.filled<f64>(MAX_ELLIPSOIDS, 0.0)
+        sxy: Vec.filled<f64>(MAX_ELLIPSOIDS, 0.0)
+        syy: Vec.filled<f64>(MAX_ELLIPSOIDS, 0.0)
+        mxd: Vec.filled<f64>(MAX_ELLIPSOIDS, 0.0)
+        myd: Vec.filled<f64>(MAX_ELLIPSOIDS, 0.0)
+        inv_xx: Vec.filled<f64>(MAX_ELLIPSOIDS, 0.0)
+        inv_xy: Vec.filled<f64>(MAX_ELLIPSOIDS, 0.0)
+        inv_yy: Vec.filled<f64>(MAX_ELLIPSOIDS, 0.0)
+        wv: Vec.filled<f64>(MAX_ELLIPSOIDS, 0.0)
+        hv: Vec.filled<f64>(MAX_ELLIPSOIDS, 0.0)
+        z_rem: Vec.filled<f64>(MAX_ELLIPSOIDS, 0.0)
+        sh_x: Vec.filled<f64>(MAX_ELLIPSOIDS, 0.0)
+        sh_z: Vec.filled<f64>(MAX_ELLIPSOIDS, 0.0)
+        sh_xx: Vec.filled<f64>(MAX_ELLIPSOIDS, 0.0)
+        sh_xz: Vec.filled<f64>(MAX_ELLIPSOIDS, 0.0)
+        sh_zz: Vec.filled<f64>(MAX_ELLIPSOIDS, 0.0)
+        sh_r: Vec.filled<f64>(MAX_ELLIPSOIDS, 0.0)
+        dir_c: move dc
+        dir_s: move ds
+        sup_x: Vec.filled<f64>(MAX_ELLIPSOIDS * SUP_N, 0.0)
+        sup_y: Vec.filled<f64>(MAX_ELLIPSOIDS * SUP_N, 0.0)
+        sup_h: Vec.filled<f64>(MAX_ELLIPSOIDS * SUP_N, 0.0)
+        sup_k: Vec.filled<f64>(MAX_ELLIPSOIDS * SUP_N, 0.0)
+        gw: 0
+        gh: 0
+        gx: 0.0
+        gy: 0.0
+        gs: 1.0
+        grid_cap: 0
+        parts_sdf: []
+        sum_sdf: []
+        copy_sdf: []
+        tmp_sdf: []
+        edges: []
+        contours: ContourSet { pts: [], ends: [] }
+        band: BandScratch { run: [], arc_l: [], side_a: [], side_b: [] }
+        rim: RimScratch { w: [], tmp: [], nx: [], ny: [] }
+    }
+}
+
+priv fn add_ellipsoid(
+    mut rg: RigRenderer,
+    p_id: i32,
+    pos: Vec3,
+    v00: f64,
+    v01: f64,
+    v02: f64,
+    v11: f64,
+    v12: f64,
+    v22: f64,
+    has_floor: bool,
+    floor_y: f64
+) {
+    if rg.count >= MAX_ELLIPSOIDS { return }
+    let w = rg.count
+    rg.count += 1
+    let c00 = v00
+    let c01 = v01
+    let c02 = v02
+    let c11 = v11
+    let c12 = v12
+    let c22 = v22
+    if has_floor {
+        let s = std.f64.sqrt(std.f64.max(0.0, c11))
+        let d = pos.y - floor_y
+        if d < s && s > 1e-6 {
+            let k = std.f64.max(0.3, d / s)
+            let c = std.f64.pow(k, -0.22)
+            c01 *= k * c
+            c12 *= k * c
+            c11 *= k * k
+            c00 *= c * c
+            c02 *= c * c
+            c22 *= c * c
+        }
+    }
+    rg.part[w] = p_id
+    rg.ey[w] = pos.y
+    rg.vx[w] = pos.x
+    rg.vy[w] = pos.z * SIN_ELEV - pos.y * COS_ELEV
+    rg.vz[w] = pos.z * COS_ELEV + pos.y * SIN_ELEV
+
+    let c = c00
+    let y = c02 * SIN_ELEV - c01 * COS_ELEV
+    let p = c22 * SIN_ELEV * SIN_ELEV - 2.0 * c12 * SIN_ELEV * COS_ELEV + c11 * COS_ELEV * COS_ELEV
+    let d = c02 * COS_ELEV + c01 * SIN_ELEV
+    let j = c22 * SIN_ELEV * COS_ELEV + c12 * (SIN_ELEV * SIN_ELEV - COS_ELEV * COS_ELEV) - c11 * SIN_ELEV * COS_ELEV
+    let zz = c22 * COS_ELEV * COS_ELEV + 2.0 * c12 * SIN_ELEV * COS_ELEV + c11 * SIN_ELEV * SIN_ELEV
+
+    rg.sxx[w] = c
+    rg.sxy[w] = y
+    rg.syy[w] = p
+    rg.mxd[w] = d
+    rg.myd[w] = j
+    let det = std.f64.max(c * p - y * y, 1e-6)
+    rg.inv_xx[w] = p / det
+    rg.inv_xy[w] = -y / det
+    rg.inv_yy[w] = c / det
+    rg.wv[w] = rg.inv_xx[w] * d + rg.inv_xy[w] * j
+    rg.hv[w] = rg.inv_xy[w] * d + rg.inv_yy[w] * j
+    rg.z_rem[w] = std.f64.max(0.0, zz - (rg.wv[w] * d + rg.hv[w] * j))
+    rg.rad2[w] = c + p
+    rg.rad_avg[w] = std.f64.sqrt(std.f64.max(0.0, (c + p) * 0.5))
+
+    let ey_fac = std.f64.exp(-std.f64.max(0.0, pos.y) / 34.0)
+    let nf = 0.34 * ey_fac
+    let lf = 0.13 * ey_fac
+    let vv = 34.0 * (1.0 - ey_fac)
+    rg.sh_x[w] = pos.x + 0.34 * vv
+    rg.sh_z[w] = pos.z + 0.13 * vv
+    let ux = c00 + 2.0 * nf * c01 + nf * nf * c11
+    let ca = c02 + nf * c12 + lf * c01 + nf * lf * c11
+    let az = c22 + 2.0 * lf * c12 + lf * lf * c11
+    rg.sh_xx[w] = ux
+    rg.sh_xz[w] = ca
+    rg.sh_zz[w] = az
+    let avg = (ux + az) * 0.5
+    let eig = std.f64.hypot((ux - az) * 0.5, ca)
+    rg.sh_r[w] = std.f64.sqrt(std.f64.max(0.0, if p_id >= PART_EAR_L { avg + eig } else { avg - eig }))
+}
+
+priv fn add_axes_ellipsoid(
+    mut rg: RigRenderer,
+    p_id: i32,
+    pos: Vec3,
+    ax: Vec3,
+    ay: Vec3,
+    az: Vec3,
+    rx: f64,
+    ry: f64,
+    rz: f64
+) {
+    let f = rx * rx
+    let g = ry * ry
+    let h = rz * rz
+    add_ellipsoid(
+        mut rg, p_id, pos,
+        ax.x * ax.x * f + ay.x * ay.x * g + az.x * az.x * h,
+        ax.x * ax.y * f + ay.x * ay.y * g + az.x * az.y * h,
+        ax.x * ax.z * f + ay.x * ay.z * g + az.x * az.z * h,
+        ax.y * ax.y * f + ay.y * ay.y * g + az.y * az.y * h,
+        ax.y * ax.z * f + ay.y * ay.z * g + az.y * az.z * h,
+        ax.z * ax.z * f + ay.z * ay.z * g + az.z * az.z * h,
+        false, 0.0
+    )
+}
+
+priv fn add_iso_sphere(
+    mut rg: RigRenderer,
+    pid: i32,
+    pos: Vec3,
+    rad: f64,
+    ground: bool,
+    floor_y: f64,
+    p00: f64,
+    p01: f64,
+    p02: f64,
+    p11: f64,
+    p12: f64,
+    p22: f64
+) {
+    let s2 = rad * rad
+    add_ellipsoid(mut rg, pid, pos, p00 * s2, p01 * s2, p02 * s2, p11 * s2, p12 * s2, p22 * s2, ground, floor_y)
+}
+
+priv fn rot_ear_axis(sk: Skeleton, x: f64, y: f64, z: f64, ca: f64, sa: f64, cb: f64, sb: f64) -> Vec3 {
+    let y1 = y * ca - z * sa
+    let z1 = y * sa + z * ca
+    let x2 = x * cb - y1 * sb
+    let y2 = x * sb + y1 * cb
+    v3(
+        sk.hx.x * x2 + sk.hy.x * y2 + sk.hz.x * z1,
+        sk.hx.y * x2 + sk.hy.y * y2 + sk.hz.y * z1,
+        sk.hx.z * x2 + sk.hy.z * y2 + sk.hz.z * z1
+    )
+}
+
+priv fn build_ellipsoids(mut rg: RigRenderer, mut sk: Skeleton, p: Pose, hi: bool) {
+    rg.count = 0
+    rg.chains.clear()
+    let xf = sk.xf.clone()
+    let up = sk.up
+    let floor_y = p.root.y
+    let tx = xf_vec(xf, v3(1.0, 0.0, 0.0))
+    let ty = xf_vec(xf, v3(0.0, 1.0, 0.0))
+    let tz = xf_vec(xf, v3(0.0, 0.0, 1.0))
+    let p00 = tx.x * tx.x + ty.x * ty.x + tz.x * tz.x
+    let p01 = tx.x * tx.y + ty.x * ty.y + tz.x * tz.y
+    let p02 = tx.x * tx.z + ty.x * ty.z + tz.x * tz.z
+    let p11 = tx.y * tx.y + ty.y * ty.y + tz.y * tz.y
+    let p12 = tx.y * tx.z + ty.y * ty.z + tz.y * tz.z
+    let p22 = tx.z * tx.z + ty.z * ty.z + tz.z * tz.z
+
+    // Body + neck
+    let y0 = rg.count
+    let n_scale = clamp_f64(std.f64.pow(28.0 / std.f64.max(sk.sl, 8.0), 0.25), 0.93, 1.13)
+    let r_pelvis = mix(14.8, 19.0, up) * n_scale
+    let r_mid = mix(14.4, 19.0, up) * n_scale
+    let r_chest = mix(14.6, 16.4, up) * n_scale
+    let r_neck = mix(10.6, 12.6, up)
+    let c_steps: u64 = if hi { 10 } else { 5 }
+    let g_steps: u64 = if hi { 8 } else { 3 }
+    for i in 0..=c_steps {
+        let t = i.to_f64() / c_steps.to_f64()
+        let r = (1.0 - t) * (1.0 - t) * r_pelvis + 2.0 * t * (1.0 - t) * r_mid + t * t * r_chest
+        add_iso_sphere(mut rg, PART_BODY, v3_bez(sk.pelvis, sk.mid, sk.chest, t), r, true, floor_y, p00, p01, p02, p11, p12, p22)
+    }
+    for i in 1..=g_steps {
+        let t = i.to_f64() / g_steps.to_f64()
+        add_iso_sphere(mut rg, PART_BODY, v3_bez(sk.chest, sk.neck_ctl, sk.head, t), mix(r_chest, r_neck, std.f64.sqrt(t)), true, floor_y, p00, p01, p02, p11, p12, p22)
+    }
+    rg.chains.push(ChainRange { part: PART_BODY, a: y0, b: rg.count - 1, rim: 0 })
+    sk.chest_at = y0 + c_steps
+
+    // 4 Legs (parts 1..4)
+    let legs: [SolvedLeg; 4] = [sk.leg_fl.clone(), sk.leg_fr.clone(), sk.leg_bl.clone(), sk.leg_br.clone()]
+    let l_steps: u64 = if hi { 8 } else { 4 }
+    for li in 0u64..4 {
+        let lg = legs[li]
+        let anchor = if lg.front { sk.chest } else { sk.pelvis }
+        let oa = v3_lerp(lg.hip, anchor, 0.22)
+        let start = rg.count
+        let sa = v3(
+            lg.knee.x * 1.7 - (lg.hip.x + lg.paw.x) * 0.35,
+            lg.knee.y * 1.7 - (lg.hip.y + lg.paw.y) * 0.35,
+            lg.knee.z * 1.7 - (lg.hip.z + lg.paw.z) * 0.35
+        )
+        let q0 = if lg.front { 7.4 } else { mix(8.6, 12.0, up) }
+        let q1 = if lg.front { 6.4 } else { mix(7.2, 9.5, up) }
+        let q2 = 5.1
+        for k in 0..=l_steps {
+            let t = k.to_f64() / l_steps.to_f64()
+            let r = (1.0 - t) * (1.0 - t) * q0 + 2.0 * t * (1.0 - t) * q1 + t * t * q2
+            add_iso_sphere(mut rg, 1 + li.to_i32(), v3_bez(oa, sa, lg.paw, t), r, true, floor_y, p00, p01, p02, p11, p12, p22)
+        }
+        let av = xf_vec(xf, lg.dir)
+        let cv = 4.5 * 4.5
+        let kv = 7.0 * 7.0 - cv
+        let ca = v3_nrm(v3_cross(v3(0.0, 1.0, 0.0), lg.dir), v3(1.0, 0.0, 0.0))
+        let ta = xf_vec(xf, ca)
+        let xa = 5.2 * 5.2 - cv
+        add_ellipsoid(
+            mut rg, 1 + li.to_i32(), lg.foot,
+            p00 * cv + av.x * av.x * kv + ta.x * ta.x * xa,
+            p01 * cv + av.x * av.y * kv + ta.x * ta.y * xa,
+            p02 * cv + av.x * av.z * kv + ta.x * ta.z * xa,
+            p11 * cv + av.y * av.y * kv + ta.y * ta.y * xa,
+            p12 * cv + av.y * av.z * kv + ta.y * ta.z * xa,
+            p22 * cv + av.z * av.z * kv + ta.z * ta.z * xa,
+            true, floor_y
+        )
+        rg.chains.push(ChainRange { part: 1 + li.to_i32(), a: start, b: rg.count - 1, rim: 1 })
+    }
+
+    // Tail (part 5)
+    let tail_start = rg.count
+    for i in 0..=TAIL_N {
+        add_iso_sphere(mut rg, PART_TAIL, sk.tail[i], tail_radius(i.to_f64()), false, floor_y, p00, p01, p02, p11, p12, p22)
+        if hi && i < TAIL_N {
+            let r0 = sk.tail[if i > 0 { i - 1 } else { 0 }]
+            let e0 = sk.tail[i]
+            let o0 = sk.tail[i + 1]
+            let s0 = sk.tail[if i + 2 < TAIL_N { i + 2 } else { TAIL_N }]
+            let mid_pt = v3(
+                (9.0 * (e0.x + o0.x) - r0.x - s0.x) / 16.0,
+                (9.0 * (e0.y + o0.y) - r0.y - s0.y) / 16.0,
+                (9.0 * (e0.z + o0.z) - r0.z - s0.z) / 16.0
+            )
+            add_iso_sphere(mut rg, PART_TAIL, mid_pt, tail_radius(i.to_f64() + 0.5), false, floor_y, p00, p01, p02, p11, p12, p22)
+        }
+    }
+    rg.chains.push(ChainRange { part: PART_TAIL, a: tail_start, b: rg.count - 1, rim: 1 })
+
+    // Skull (part 6)
+    let skull_start = rg.count
+    add_axes_ellipsoid(mut rg, PART_SKULL, sk.head, sk.hx, sk.hy, sk.hz, SKULL_X, SKULL_Y, SKULL_Z)
+    rg.chains.push(ChainRange { part: PART_SKULL, a: skull_start, b: rg.count - 1, rim: 2 })
+
+    // Ears (parts 7 & 8)
+    let ear_steps: u64 = if hi { 12 } else { 6 }
+    for ei in 0i32..2 {
+        let ear_pid = if ei == 0 { PART_EAR_L } else { PART_EAR_R }
+        let side = if ei == 0 { 1.0 } else { -1.0 }
+        let ear_p = if ei == 0 { p.ear_l } else { p.ear_r }
+        let ear_start = rg.count
+        for q in 0..ear_steps {
+            let eq = q.to_f64() / (ear_steps - 1).to_f64()
+            let dist_v = EAR_H * (0.4 * eq + 0.6 * eq * eq)
+            let sl = ear_slice(side, ear_p, dist_v)
+            let ca = std.f64.cos(sl.a)
+            let sa = std.f64.sin(sl.a)
+            let cb = std.f64.cos(sl.b)
+            let sb = std.f64.sin(sl.b)
+            add_axes_ellipsoid(
+                mut rg, ear_pid, head_pt(sk, sl.x, sl.y, sl.z),
+                rot_ear_axis(sk, 1.0, 0.0, 0.0, ca, sa, cb, sb),
+                rot_ear_axis(sk, 0.0, 1.0, 0.0, ca, sa, cb, sb),
+                rot_ear_axis(sk, 0.0, 0.0, 1.0, ca, sa, cb, sb),
+                sl.hw, 1.0 + 0.03 * dist_v, sl.th
+            )
+        }
+        rg.chains.push(ChainRange { part: ear_pid, a: ear_start, b: rg.count - 1, rim: 3 })
+        let base_idx = rg.count - 1
+        add_axes_ellipsoid(mut rg, PART_SKULL, sk.head, sk.hx, sk.hy, sk.hz, SKULL_X * 0.995, SKULL_Y * 0.995, SKULL_Z * 0.995)
+        rg.chains.push(ChainRange { part: ear_pid, a: base_idx, b: rg.count - 1, rim: 0 })
+    }
+}
+
+priv fn project_supports(mut rg: RigRenderer, step: u64) {
+    for r in 0..rg.count {
+        let v = rg.sxx[r]
+        let a = rg.sxy[r]
+        let e = rg.syy[r]
+        let ix = rg.vx[r]
+        let iy = rg.vy[r]
+        let base = r * SUP_N
+        let m: u64 = 0
+        while m < SUP_N {
+            let w = rg.dir_c[m]
+            let c = rg.dir_s[m]
+            let y = v * w + a * c
+            let p = a * w + e * c
+            let d = std.f64.sqrt(std.f64.max(1e-12, y * w + p * c))
+            rg.sup_x[base + m] = ix + y / d
+            rg.sup_y[base + m] = iy + p / d
+            rg.sup_h[base + m] = ix * w + iy * c + d
+            m += step
+        }
+    }
+}
+
+priv fn depth_at(rg: RigRenderer, px: f64, py: f64, skip_mask: u32) -> f64 {
+    let n = rg.count
+    let vx = rg.vx.view_of()[0..n]
+    let vy = rg.vy.view_of()[0..n]
+    let rad2 = rg.rad2.view_of()[0..n]
+    let best = -1e9
+    for e in 0..n {
+        let dx = px - vx[e]
+        let dy = py - vy[e]
+        if dx * dx + dy * dy > rad2[e] { continue }
+        if ((skip_mask >> rg.part[e].to_u32()) & 1) != 0 { continue }
+        let t = 1.0 - (dx * dx * rg.inv_xx[e] + 2.0 * dx * dy * rg.inv_xy[e] + dy * dy * rg.inv_yy[e])
+        if t <= 0.0 { continue }
+        let z = rg.vz[e] + rg.wv[e] * dx + rg.hv[e] * dy + std.f64.sqrt(t * rg.z_rem[e])
+        if z > best { best = z }
+    }
+    best
+}
+
+priv fn ensure_grid(mut rg: RigRenderer, px_scale: f64) {
+    let min_x = 1e9
+    let min_y = 1e9
+    let max_x = -1e9
+    let max_y = -1e9
+    for r in 0..rg.count {
+        let tx = std.f64.sqrt(std.f64.max(0.0, rg.sxx[r]))
+        let ty = std.f64.sqrt(std.f64.max(0.0, rg.syy[r]))
+        min_x = std.f64.min(min_x, rg.vx[r] - tx)
+        max_x = std.f64.max(max_x, rg.vx[r] + tx)
+        min_y = std.f64.min(min_y, rg.vy[r] - ty)
+        max_y = std.f64.max(max_y, rg.vy[r] + ty)
+    }
+    let gs = if px_scale > 3.0 { 0.55 } else { clamp_f64(3.2 / px_scale, 1.0, 1.25) }
+    rg.gs = gs
+    rg.gx = std.f64.floor((min_x - SDF_MARGIN) / gs) * gs
+    rg.gy = std.f64.floor((min_y - SDF_MARGIN) / gs) * gs
+    rg.gw = (std.f64.ceil((max_x + SDF_MARGIN - rg.gx) / gs).to_u64()) + 1
+    rg.gh = (std.f64.ceil((max_y + SDF_MARGIN - rg.gy) / gs).to_u64()) + 1
+    let cells = rg.gw * rg.gh
+    if cells > rg.grid_cap {
+        let cap = std.f64.ceil(cells.to_f64() * 1.3).to_u64()
+        rg.grid_cap = cap
+        rg.parts_sdf = Vec.filled<f64>(cap * 9, SDF_INF)
+        rg.sum_sdf = Vec.filled<f64>(cap, SDF_INF)
+        rg.copy_sdf = Vec.filled<f64>(cap, SDF_INF)
+        rg.tmp_sdf = Vec.filled<f64>(cap, SDF_INF)
+        rg.edges = Vec.filled<i32>(cap * 2, -1)
+    }
+}
+
+priv fn stamp_capsule_sdf(mut rg: RigRenderer, part_idx: u64, r: u64, v: u64, step: u64, k_smooth: f64, inset: f64) {
+    let base_r = r * SUP_N
+    let base_v = v * SUP_N
+    let m: u64 = 0
+    while m < SUP_N {
+        rg.sup_k[m] = std.f64.max(rg.sup_h[base_r + m], rg.sup_h[base_v + m]) - inset
+        m += step
+    }
+    let gx = rg.gx
+    let gy = rg.gy
+    let gs = rg.gs
+    let gw = rg.gw
+    let gh = rg.gh
+
+    let c0_i = std.f64.floor((-rg.sup_k[SUP_N / 2] - SDF_MARGIN - gx) / gs).to_i64()
+    let c1_i = std.f64.ceil((rg.sup_k[0] + SDF_MARGIN - gx) / gs).to_i64()
+    let r0_i = std.f64.floor((-rg.sup_k[SUP_N * 3 / 4] - SDF_MARGIN - gy) / gs).to_i64()
+    let r1_i = std.f64.ceil((rg.sup_k[SUP_N / 4] + SDF_MARGIN - gy) / gs).to_i64()
+    let c0: u64 = if c0_i < 0 { 0 } else { c0_i.to_u64() }
+    let c1: u64 = if c1_i < 0 { 0 } else if c1_i.to_u64() >= gw { gw - 1 } else { c1_i.to_u64() }
+    let r0: u64 = if r0_i < 0 { 0 } else { r0_i.to_u64() }
+    let r1: u64 = if r1_i < 0 { 0 } else if r1_i.to_u64() >= gh { gh - 1 } else { r1_i.to_u64() }
+    if c0 > c1 || r0 > r1 { return }
+
+    let mx = (rg.vx[r] + rg.vx[v]) * 0.5
+    let my = (rg.vy[r] + rg.vy[v]) * 0.5
+    let bound_r = std.f64.max(
+        std.f64.sqrt(std.f64.max(rg.sxx[r], rg.syy[r]) + std.f64.abs(rg.sxy[r])),
+        std.f64.sqrt(std.f64.max(rg.sxx[v], rg.syy[v]) + std.f64.abs(rg.sxy[v]))
+    ) + std.f64.hypot(rg.vx[r] - rg.vx[v], rg.vy[r] - rg.vy[v]) * 0.5 - inset
+
+    let plane = part_idx * rg.grid_cap
+    // No cell farther than this from the capsule centre can pass the distance test below.
+    let reach = bound_r + SDF_MARGIN
+    if reach < 0.0 { return }
+    let ks = rg.sup_k.view_of()[0..SUP_N]
+    let dc = rg.dir_c.view_of()[0..SUP_N]
+    let ds = rg.dir_s.view_of()[0..SUP_N]
+    for gy_i in r0..=r1 {
+        let u = gy + gy_i.to_f64() * gs
+        let dy2 = (u - my) * (u - my)
+        let half2 = reach * reach - dy2
+        if half2 < 0.0 { continue }
+        let half = std.f64.sqrt(half2)
+        let lo = (std.f64.floor((mx - half - gx) / gs) - 1.0).to_u64()
+        let hi = (std.f64.ceil((mx + half - gx) / gs) + 1.0).to_u64()
+        let cs = if lo > c0 { lo } else { c0 }
+        let ce = if hi < c1 { hi } else { c1 }
+        if cs > ce { continue }
+        let row_off = plane + gy_i * gw
+        stamp_capsule_row(
+            mut rg.parts_sdf.slice_mut(row_off + cs, row_off + ce + 1),
+            ks, dc, ds, gx, cs, gs, u, mx, dy2, bound_r, k_smooth, step
+        )
+    }
+}
+
+/// Merge one capsule into one grid row; `row[i]` is the cell at column `col0 + i`.
+priv fn stamp_capsule_row(
+    mut row: [f64],
+    ks: [f64],
+    dc: [f64],
+    ds: [f64],
+    gx: f64,
+    col0: u64,
+    gs: f64,
+    u: f64,
+    mx: f64,
+    dy2: f64,
+    bound_r: f64,
+    k_smooth: f64,
+    step: u64
+) {
+    let w8 = SUP_N / 8
+    let m0 = ks[0]
+    let m1 = ks[w8]
+    let m2 = ks[2 * w8]
+    let m3 = ks[3 * w8]
+    let m4 = ks[4 * w8]
+    let m5 = ks[5 * w8]
+    let m6 = ks[6 * w8]
+    let m7 = ks[7 * w8]
+    let e2 = u - m2
+    let e6 = -u - m6
+    for i in 0..row.len() {
+        let za = row[i]
+        if za < -7.0 { continue }
+        let o = gx + (col0 + i).to_f64() * gs
+        let tq = bound_r + (if za + k_smooth < SDF_MARGIN { za + k_smooth } else { SDF_MARGIN })
+        if tq < 0.0 || (o - mx) * (o - mx) + dy2 > tq * tq { continue }
+
+        // Best of the 8 compass directions, picked pairwise so the comparisons run in parallel.
+        let ia = (o + u) * INV_SQRT2
+        let ra = (u - o) * INV_SQRT2
+        let e0 = o - m0
+        let e1 = ia - m1
+        let e3 = ra - m3
+        let e4 = -o - m4
+        let e5 = -ia - m5
+        let e7 = -ra - m7
+        let b01 = if e1 > e0 { e1 } else { e0 }
+        let i01 = if e1 > e0 { w8 } else { 0 }
+        let b23 = if e3 > e2 { e3 } else { e2 }
+        let i23 = if e3 > e2 { 3 * w8 } else { 2 * w8 }
+        let b45 = if e5 > e4 { e5 } else { e4 }
+        let i45 = if e5 > e4 { 5 * w8 } else { 4 * w8 }
+        let b67 = if e7 > e6 { e7 } else { e6 }
+        let i67 = if e7 > e6 { 7 * w8 } else { 6 * w8 }
+        let b03 = if b23 > b01 { b23 } else { b01 }
+        let i03 = if b23 > b01 { i23 } else { i01 }
+        let b47 = if b67 > b45 { b67 } else { b45 }
+        let i47 = if b67 > b45 { i67 } else { i45 }
+        let ea = if b47 > b03 { b47 } else { b03 }
+        if ea > za + k_smooth || ea > SDF_MARGIN { continue }
+        let oa: u64 = if b47 > b03 { i47 } else { i03 }
+
+        let next_a = if oa + step == SUP_N { 0 } else { oa + step }
+        let eq = o * dc[next_a] + u * ds[next_a] - ks[next_a]
+        let prev_a = if oa == 0 { SUP_N - step } else { oa - step }
+        let ep = o * dc[prev_a] + u * ds[prev_a] - ks[prev_a]
+        if eq > ea {
+            while eq > ea {
+                ep = ea
+                ea = eq
+                oa = if oa + step == SUP_N { 0 } else { oa + step }
+                let na = if oa + step == SUP_N { 0 } else { oa + step }
+                eq = o * dc[na] + u * ds[na] - ks[na]
+            }
+        } else {
+            while ep > ea {
+                eq = ea
+                ea = ep
+                oa = if oa == 0 { SUP_N - step } else { oa - step }
+                let pa = if oa == 0 { SUP_N - step } else { oa - step }
+                ep = o * dc[pa] + u * ds[pa] - ks[pa]
+            }
+        }
+        let fq = 2.0 * ea - ep - eq
+        if fq > 1e-6 {
+            ea += (eq - ep) * (eq - ep) / (8.0 * fq)
+        }
+        if k_smooth > 0.0 {
+            let av = std.f64.max(k_smooth - std.f64.abs(ea - za), 0.0) / k_smooth
+            row[i] = std.f64.min(ea, za) - av * av * k_smooth * 0.25
+        } else if ea < za {
+            row[i] = ea
+        }
+    }
+}
+
+priv fn part_bbox(rg: RigRenderer, part_id: i32) -> (u64, u64, u64, u64) {
+    let min_x = 1e9
+    let min_y = 1e9
+    let max_x = -1e9
+    let max_y = -1e9
+    for i in 0..rg.count {
+        if rg.part[i] == part_id || (part_id >= PART_EAR_L && rg.part[i] == PART_SKULL) {
+            let r = rg.rad_avg[i] * 1.5 + 4.0
+            min_x = std.f64.min(min_x, rg.vx[i] - r)
+            max_x = std.f64.max(max_x, rg.vx[i] + r)
+            min_y = std.f64.min(min_y, rg.vy[i] - r)
+            max_y = std.f64.max(max_y, rg.vy[i] + r)
+        }
+    }
+    let c0_i = std.f64.floor((min_x - rg.gx) / rg.gs).to_i64()
+    let r0_i = std.f64.floor((min_y - rg.gy) / rg.gs).to_i64()
+    let c1_i = std.f64.ceil((max_x - rg.gx) / rg.gs).to_i64()
+    let r1_i = std.f64.ceil((max_y - rg.gy) / rg.gs).to_i64()
+    let c0: u64 = if c0_i < 0 { 0 } else { c0_i.to_u64() }
+    let r0: u64 = if r0_i < 0 { 0 } else { r0_i.to_u64() }
+    let c1: u64 = if c1_i < 0 { 0 } else if c1_i.to_u64() >= rg.gw { rg.gw - 1 } else { c1_i.to_u64() }
+    let r1: u64 = if r1_i < 0 { 0 } else if r1_i.to_u64() >= rg.gh { rg.gh - 1 } else { r1_i.to_u64() }
+    (c0, r0, c1, r1)
+}
+
+priv fn blur_row(mut dst: [f64], src: [f64]) {
+    let n = src.len()
+    if n < 2 || dst.len() != n { return }
+    dst[0] = src[0]
+    dst[n - 1] = src[n - 1]
+    for i in 1..(n - 1) {
+        dst[i] = (src[i - 1] + 2.0 * src[i] + src[i + 1]) * 0.25
+    }
+}
+
+priv fn blur_column_step(mut dst: [f64], above: [f64], mid: [f64], below: [f64]) {
+    let n = dst.len()
+    if above.len() != n || mid.len() != n || below.len() != n { return }
+    for i in 0..n {
+        dst[i] = (above[i] + 2.0 * mid[i] + below[i]) * 0.25
+    }
+}
+
+/// Separable 1-2-1 blur of the cells `x0..=x1`, `y0..=y1` of one `gw`-wide field at `off`.
+priv fn blur_field(mut field: Vec<f64>, mut tmp: Vec<f64>, off: u64, gw: u64, passes: i32, x0: u64, y0: u64, x1: u64, y1: u64) {
+    if x0 >= x1 || y0 >= y1 || passes <= 0 { return }
+    for _ in 0..passes {
+        for r in y0..=y1 {
+            let a = r * gw + x0
+            let b = r * gw + x1 + 1
+            blur_row(mut tmp.slice_mut(a, b), field.view_of()[(off + a)..(off + b)])
+        }
+        let t = tmp.view_of()
+        for r in (y0 + 1)..y1 {
+            let a = r * gw + x0
+            let b = r * gw + x1 + 1
+            blur_column_step(mut field.slice_mut(off + a, off + b), t[(a - gw)..(b - gw)], t[a..b], t[(a + gw)..(b + gw)])
+        }
+    }
+}
+
+priv fn smin(a: f64, b: f64, k: f64) -> f64 {
+    let d = k - std.f64.abs(a - b)
+    let lo = if a < b { a } else { b }
+    let dd = if d > 0.0 { d } else { 0.0 }
+    lo - dd * dd / k * 0.25
+}
+
+/// Fuse every part plane except the tail into the body silhouette field.
+priv fn fuse_parts(mut out: [f64], parts: [f64], cap: u64, leg_k: f64) {
+    let n = out.len()
+    let body = parts[0..n]
+    let l1 = parts[cap..(cap + n)]
+    let l2 = parts[(2 * cap)..(2 * cap + n)]
+    let l3 = parts[(3 * cap)..(3 * cap + n)]
+    let l4 = parts[(4 * cap)..(4 * cap + n)]
+    let skull = parts[(6 * cap)..(6 * cap + n)]
+    let ear_l = parts[(7 * cap)..(7 * cap + n)]
+    let ear_r = parts[(8 * cap)..(8 * cap + n)]
+    for i in 0..n {
+        let bv = body[i]
+        let sv = skull[i]
+        let acc = smin(bv, sv, 4.0)
+        let c1 = smin(bv, l1[i], leg_k)
+        acc = if c1 < acc { c1 } else { acc }
+        let c2 = smin(bv, l2[i], leg_k)
+        acc = if c2 < acc { c2 } else { acc }
+        let c3 = smin(bv, l3[i], leg_k)
+        acc = if c3 < acc { c3 } else { acc }
+        let c4 = smin(bv, l4[i], leg_k)
+        acc = if c4 < acc { c4 } else { acc }
+        let ear_min = if ear_l[i] < ear_r[i] { ear_l[i] } else { ear_r[i] }
+        let head_ears = smin(sv, ear_min, 2.0)
+        out[i] = if head_ears < acc { head_ears } else { acc }
+    }
+}
+
+priv fn fuse_tail(mut sum: [f64], tail: [f64]) {
+    let n = sum.len()
+    if tail.len() != n { return }
+    for i in 0..n {
+        sum[i] = smin(sum[i], tail[i], 5.0)
+    }
+}
+
+/// Undo the silhouette blur within 12 units of an ear tip so ears stay pointed. A cell near both
+/// tips is handled once, by the `first` call, using the closer tip.
+priv fn sharpen_ear_tip(mut rg: RigRenderer, tip: ProjPt, other: ProjPt, first: bool) {
+    let c0_f = std.f64.floor((tip.x - 12.0 - rg.gx) / rg.gs)
+    let c1_f = std.f64.ceil((tip.x + 12.0 - rg.gx) / rg.gs)
+    let r0_f = std.f64.floor((tip.y - 12.0 - rg.gy) / rg.gs)
+    let r1_f = std.f64.ceil((tip.y + 12.0 - rg.gy) / rg.gs)
+    if c1_f < 0.0 || r1_f < 0.0 { return }
+    let c0 = c0_f.to_u64()
+    let r0 = r0_f.to_u64()
+    let c1 = if c1_f.to_u64() + 1 < rg.gw { c1_f.to_u64() + 1 } else { rg.gw }
+    let r1 = if r1_f.to_u64() + 1 < rg.gh { r1_f.to_u64() + 1 } else { rg.gh }
+    for r in r0..r1 {
+        let py = rg.gy + r.to_f64() * rg.gs
+        for c in c0..c1 {
+            let px = rg.gx + c.to_f64() * rg.gs
+            let near = (px - tip.x) * (px - tip.x) + (py - tip.y) * (py - tip.y)
+            if near >= 144.0 { continue }
+            let far = (px - other.x) * (px - other.x) + (py - other.y) * (py - other.y)
+            if !first && far < 144.0 { continue }
+            let u = if near < far { near } else { far }
+            let idx = r * rg.gw + c
+            rg.sum_sdf[idx] = mix(rg.copy_sdf[idx], rg.sum_sdf[idx], smoothstep(4.0, 12.0, std.f64.sqrt(u)))
+        }
+    }
+}
+
+priv fn fill_f64(mut xs: [f64], v: f64) {
+    for x in mut xs { x = v }
+}
+
+priv fn copy_f64(mut dst: [f64], src: [f64]) {
+    let n = dst.len()
+    if src.len() != n { return }
+    for i in 0..n { dst[i] = src[i] }
+}
+
+priv fn build_sdf_fields(mut rg: RigRenderer, px_scale: f64, step: u64, sk: Skeleton, p: Pose) {
+    ensure_grid(mut rg, px_scale)
+    let cells = rg.gw * rg.gh
+    let cap = rg.grid_cap
+    for pid in 0u64..9 {
+        fill_f64(mut rg.parts_sdf.slice_mut(pid * cap, pid * cap + cells), SDF_INF)
+    }
+    for ci in 0..rg.chains.len() {
+        let ch = rg.chains[ci]
+        let end = if ch.b > ch.a + 1 { ch.b } else { ch.a + 1 }
+        let is_leg = ch.rim == 1 && ch.part != PART_TAIL
+        for s in ch.a..end {
+            let nxt = if s + 1 < ch.b { s + 1 } else { ch.b }
+            let k_sm = if is_leg && s == end - 1 { 2.5 } else { 0.0 }
+            stamp_capsule_sdf(mut rg, ch.part.to_u64(), s, nxt, step, k_sm, 0.0)
+        }
+    }
+
+    // Crouch / loaf web blending when pelvis is low.
+    let floor_y = p.root.y
+    let crouch = (1.0 - smoothstep(17.0, 24.0, sk.pelvis.y - floor_y)) * (1.0 - smoothstep(0.2, 0.6, std.f64.abs(p.root.roll)))
+    if crouch > 0.02 {
+        let foot_idx: [u64; 4] = [0; 4]
+        let foot_up: [f64; 4] = [0.0; 4]
+        let foot_n: u64 = 0
+        for ci in 0..rg.chains.len() {
+            let ch = rg.chains[ci]
+            if ch.rim == 1 && ch.part != PART_TAIL && foot_n < 4 {
+                foot_idx[foot_n] = ch.b
+                foot_up[foot_n] = std.f64.max(0.0, rg.ey[ch.b] - floor_y - 5.0)
+                foot_n += 1
+            }
+        }
+        if foot_n == 4 {
+            for v in 0u64..4 {
+                for s in (v + 1)..4 {
+                    stamp_capsule_sdf(mut rg, 0, foot_idx[v], foot_idx[s], step, 0.0, 14.0 * (1.0 - crouch) + 1.2 * std.f64.max(foot_up[v], foot_up[s]))
+                }
+                if v < 2 && sk.up > 0.05 {
+                    stamp_capsule_sdf(mut rg, 0, sk.chest_at, foot_idx[v], step, 0.0, 14.0 * (1.0 - crouch * sk.up) + 1.2 * foot_up[v])
+                }
+            }
+        }
+    }
+
+    let leg_k = 0.5 + 4.5 * (1.0 - crouch)
+    let leg_passes = std.f64.round(2.0 * 1.1 * 1.1 / (rg.gs * rg.gs)).to_i32()
+    for pid in 1u64..=4 {
+        let bb = part_bbox(rg, pid.to_i32())
+        blur_field(mut rg.parts_sdf, mut rg.tmp_sdf, pid * cap, rg.gw, leg_passes, bb.0, bb.1, bb.2, bb.3)
+    }
+
+    fuse_parts(mut rg.sum_sdf.slice_mut(0, cells), rg.parts_sdf.view_of(), cap, leg_k)
+    copy_f64(mut rg.copy_sdf.slice_mut(0, cells), rg.sum_sdf.view_of()[0..cells])
+    let sum_passes = std.f64.round(2.0 * 1.7 * 1.7 / (rg.gs * rg.gs)).to_i32()
+    blur_field(mut rg.sum_sdf, mut rg.tmp_sdf, 0, rg.gw, sum_passes, 0, 0, rg.gw - 1, rg.gh - 1)
+
+    let tip_l = project3(sk.ear_l_tip)
+    let tip_r = project3(sk.ear_r_tip)
+    sharpen_ear_tip(mut rg, tip_l, tip_r, true)
+    sharpen_ear_tip(mut rg, tip_r, tip_l, false)
+    let p_tail = PART_TAIL.to_u64() * cap
+    fuse_tail(mut rg.sum_sdf.slice_mut(0, cells), rg.parts_sdf.view_of()[p_tail..(p_tail + cells)])
+    blur_field(mut rg.sum_sdf, mut rg.tmp_sdf, 0, rg.gw, 1, 0, 0, rg.gw - 1, rg.gh - 1)
+}
+
+/// Record marching-squares segments of `field < iso` as `edges[from] = to` links.
+priv fn link_iso_row(mut edges: [i32], top: [f64], bot: [f64], first_cell: u64, gw: u64, iso: f64) {
+    let n = top.len()
+    if n < 2 || bot.len() != n { return }
+    let tl = top[0] < iso
+    let bl = bot[0] < iso
+    for i in 1..n {
+        let tr = top[i] < iso
+        let br = bot[i] < iso
+        if tl != tr || tl != bl || tl != br {
+            let y = first_cell + i - 1
+            let e_top = y * 2
+            let e_right = (y + 1) * 2 + 1
+            let e_bot = (y + gw) * 2
+            let e_left = y * 2 + 1
+            let d: i32 = (if tl { 1 } else { 0 }) | (if tr { 2 } else { 0 }) | (if br { 4 } else { 0 }) | (if bl { 8 } else { 0 })
+            if d == 1 { edges[e_left] = e_top.to_i32() }
+            else if d == 2 { edges[e_top] = e_right.to_i32() }
+            else if d == 3 { edges[e_left] = e_right.to_i32() }
+            else if d == 4 { edges[e_right] = e_bot.to_i32() }
+            else if d == 6 { edges[e_top] = e_bot.to_i32() }
+            else if d == 7 { edges[e_left] = e_bot.to_i32() }
+            else if d == 8 { edges[e_bot] = e_left.to_i32() }
+            else if d == 9 { edges[e_bot] = e_top.to_i32() }
+            else if d == 11 { edges[e_bot] = e_right.to_i32() }
+            else if d == 12 { edges[e_right] = e_left.to_i32() }
+            else if d == 13 { edges[e_right] = e_top.to_i32() }
+            else if d == 14 { edges[e_top] = e_left.to_i32() }
+            else if d == 5 { edges[e_left] = e_top.to_i32(); edges[e_right] = e_bot.to_i32() }
+            else if d == 10 { edges[e_top] = e_right.to_i32(); edges[e_bot] = e_left.to_i32() }
+        }
+        tl = tr
+        bl = br
+    }
+}
+
+/// In-place periodic 1-2-1 smoothing of one closed `x y x y ..` loop.
+pub fn smooth_loop(mut p: [f64], passes: i32) {
+    let n = p.len()
+    if n < 4 { return }
+    for _ in 0..passes {
+        let first_x = p[0]
+        let first_y = p[1]
+        let prev_x = p[n - 2]
+        let prev_y = p[n - 1]
+        let i: u64 = 0
+        while i + 1 < n {
+            let cx = p[i]
+            let cy = p[i + 1]
+            let last = i + 3 >= n
+            let nx = if last { first_x } else { p[i + 2] }
+            let ny = if last { first_y } else { p[i + 3] }
+            p[i] = (prev_x + 2.0 * cx + nx) * 0.25
+            p[i + 1] = (prev_y + 2.0 * cy + ny) * 0.25
+            prev_x = cx
+            prev_y = cy
+            i += 2
+        }
+    }
+}
+
+/// Trace closed `iso` contours of one field window into `out`, replacing its contents.
+priv fn trace_contours(
+    mut out: ContourSet,
+    mut edges: Vec<i32>,
+    field: [f64],
+    gw: u64,
+    gx: f64,
+    gy: f64,
+    gs: f64,
+    iso: f64,
+    smooth_passes: i32,
+    bb: (u64, u64, u64, u64)
+) {
+    out.pts.clear()
+    out.ends.clear()
+    let x0 = bb.0
+    let x1 = bb.2
+    if x0 >= x1 || bb.1 >= bb.3 { return }
+    let e_start = bb.1 * gw * 2
+    let row_end = (bb.3 + 1) * gw
+    let e_end = (if row_end < field.len() { row_end } else { field.len() }) * 2
+    let links = edges.slice_mut(0, e_end)
+    for i in e_start..e_end { links[i] = -1 }
+    for r in bb.1..bb.3 {
+        let base = r * gw
+        link_iso_row(mut links, field[(base + x0)..(base + x1 + 1)], field[(base + gw + x0)..(base + gw + x1 + 1)], base + x0, gw, iso)
+    }
+
+    for start in e_start..e_end {
+        if links[start] < 0 { continue }
+        let from = out.pts.len()
+        let cur: i32 = start.to_i32()
+        while cur >= 0 {
+            let ucur = cur.to_u64()
+            let nxt = links[ucur]
+            if nxt < 0 { break }
+            let cell = ucur >> 1
+            let vert = (ucur & 1) != 0
+            let w0 = field[cell]
+            let w1 = field[if vert { cell + gw } else { cell + 1 }]
+            let denom = w1 - w0
+            let t = if std.f64.abs(denom) > 1e-12 { clamp_f64((iso - w0) / denom, 0.0, 1.0) } else { 0.5 }
+            let cy = cell / gw
+            let cx = cell - cy * gw
+            out.pts.push(gx + (cx.to_f64() + (if vert { 0.0 } else { t })) * gs)
+            out.pts.push(gy + (cy.to_f64() + (if vert { t } else { 0.0 })) * gs)
+            links[ucur] = -1
+            cur = nxt
+        }
+        let to = out.pts.len()
+        if to - from >= 12 {
+            smooth_loop(mut out.pts.slice_mut(from, to), smooth_passes)
+            out.ends.push(to)
+        } else {
+            out.pts.truncate(from)
+        }
+    }
+}
+
+priv fn trace_silhouette(mut rg: RigRenderer, iso: f64, smooth_passes: i32) {
+    let cells = rg.gw * rg.gh
+    trace_contours(
+        mut rg.contours, mut rg.edges, rg.sum_sdf.view_of()[0..cells],
+        rg.gw, rg.gx, rg.gy, rg.gs, iso, smooth_passes, (0, 0, rg.gw - 1, rg.gh - 1)
+    )
+}
+
+priv fn path_smooth_contours(canvas: u64, contours: ContourSet) needs { Win32 } {
+    Win32.d2d_path_begin(canvas)
+    let from: u64 = 0
+    for ci in 0..contours.ends.len() {
+        let to = contours.ends[ci]
+        Win32.d2d_smooth_loop(canvas, contours.pts.view_of()[from..to])
+        from = to
+    }
+}
+
+priv fn draw_shadow(mut rg: RigRenderer, canvas: u64, p: Pose, hi: bool) needs { Win32 } {
+    let a = clamp_f64(p.shadow.alpha, 0.0, 1.0) * 0.16
+    if a <= 0.002 { return }
+    let sc = p.shadow.scale
+    let layers: i32 = if hi { 11 } else { 8 }
+    let rx = p.root.x
+    let rz = p.root.z
+    let m_step: u64 = 4
+
+    Win32.d2d_save(canvas)
+    Win32.d2d_transform(canvas, 1.0, 0.0, 0.0, SIN_ELEV, 0.0, 0.0)
+    for w in 0..rg.count {
+        let base = w * SUP_N
+        let y = rx + (rg.sh_x[w] - rx) * sc
+        let pz = rz + (rg.sh_z[w] - rz) * sc
+        let d = rg.sh_xx[w] * sc * sc
+        let j = rg.sh_xz[w] * sc * sc
+        let az = rg.sh_zz[w] * sc * sc
+        let k: u64 = 0
+        while k < SUP_N {
+            let c = rg.dir_c[k]
+            let s = rg.dir_s[k]
+            let f = d * c + j * s
+            let v = j * c + az * s
+            let rad = std.f64.sqrt(std.f64.max(1e-12, f * c + v * s))
+            rg.sup_x[base + k] = y + f / rad
+            rg.sup_y[base + k] = pz + v / rad
+            rg.sup_h[base + k] = y * c + pz * s + rad
+            rg.sup_k[base + k] = rad * 0.95
+            k += m_step
+        }
+    }
+    let poly: [f64; 24] = [0.0; 24]
+    let layer_alpha = 1.0 - std.f64.pow(1.0 - a, 1.0 / layers.to_f64())
+    for l_i in 0..layers {
+        let spread = mix(-4.5, 4.5, l_i.to_f64() / (layers - 1).to_f64())
+        Win32.d2d_path_begin(canvas)
+        for ci in 0..rg.chains.len() {
+            let ch = rg.chains[ci]
+            let step: u64 = if ch.part >= PART_EAR_L && ch.b > ch.a { ch.b - ch.a }
+                else if ch.a == ch.b { 1 }
+                else if ch.part == PART_TAIL { 2 }
+                else { 1 }
+            let lim = if ch.b > ch.a + 1 { ch.b } else { ch.a + 1 }
+            let j_i = ch.a
+            while j_i < lim {
+                let nxt = if j_i + step < ch.b { j_i + step } else { ch.b }
+                let n0 = spread * (0.55 + std.f64.max(0.0, rg.ey[j_i]) / 38.0)
+                let n1 = spread * (0.55 + std.f64.max(0.0, rg.ey[nxt]) / 38.0)
+                if !(n0 < -rg.sh_r[j_i] && n1 < -rg.sh_r[nxt]) {
+                    let w0 = j_i * SUP_N
+                    let w1 = nxt * SUP_N
+                    let v: u64 = 0
+                    let at: u64 = 0
+                    while v < SUP_N {
+                        let c = rg.dir_c[v]
+                        let s = rg.dir_s[v]
+                        let g0 = std.f64.max(n0, -rg.sup_k[w0 + v])
+                        let g1 = std.f64.max(n1, -rg.sup_k[w1 + v])
+                        let pick0 = rg.sup_h[w0 + v] + g0 >= rg.sup_h[w1 + v] + g1
+                        let idx = (if pick0 { w0 } else { w1 }) + v
+                        let off = if pick0 { g0 } else { g1 }
+                        poly[at] = rg.sup_x[idx] + c * off
+                        poly[at + 1] = rg.sup_y[idx] + s * off
+                        at += 2
+                        v += m_step
+                    }
+                    Win32.d2d_polygon(canvas, poly)
+                }
+                j_i += step
+            }
+        }
+        Win32.d2d_fill(canvas, 0x000000, layer_alpha, 0)
+    }
+    Win32.d2d_restore(canvas)
+}
+
+@derive(Copy)
+priv struct DecalPt {
+    u: f64 = 0.0
+    v: f64 = 0.0
+    f: f64 = 0.0
+    ok: bool = false
+}
+
+priv fn skull_decal(rg: RigRenderer, sk: Skeleton, az: f64, el: f64, depth_bias: f64, lx: f64, ly: f64) -> DecalPt {
+    let t = std.f64.sin(az) * std.f64.cos(el)
+    let m = std.f64.sin(el)
+    let w = std.f64.cos(az) * std.f64.cos(el)
+    let c = 1.0 / std.f64.sqrt((t / SKULL_X) * (t / SKULL_X) + (m / SKULL_Y) * (m / SKULL_Y) + (w / SKULL_Z) * (w / SKULL_Z))
+    let bx = t * c
+    let by = m * c
+    let bz = w * c
+    let n0 = v3_nrm(v3(bx / (SKULL_X * SKULL_X), by / (SKULL_Y * SKULL_Y), bz / (SKULL_Z * SKULL_Z)), v3(0.0, 0.0, 1.0))
+    let tx = v3_nrm(v3(n0.z, 0.0, -n0.x), v3(1.0, 0.0, 0.0))
+    let ty = v3_cross(n0, tx)
+
+    let fx = bx + tx.x * lx + ty.x * ly
+    let fy = by + tx.y * lx + ty.y * ly
+    let fz = bz + tx.z * lx + ty.z * ly
+    let d = 1.0 / std.f64.sqrt((fx / SKULL_X) * (fx / SKULL_X) + (fy / SKULL_Y) * (fy / SKULL_Y) + (fz / SKULL_Z) * (fz / SKULL_Z))
+    fx *= d
+    fy *= d
+    fz *= d
+    let gx = fx / (SKULL_X * SKULL_X)
+    let gy = fy / (SKULL_Y * SKULL_Y)
+    let gz = fz / (SKULL_Z * SKULL_Z)
+    let g_len = std.f64.sqrt(gx * gx + gy * gy + gz * gz)
+    let hy_v = sk.hx.y * gx + sk.hy.y * gy + sk.hz.y * gz
+    let hz_v = sk.hx.z * gx + sk.hy.z * gy + sk.hz.z * gz
+    let pos = head_pt(sk, fx, fy, fz)
+    let facing = (hy_v * SIN_ELEV + hz_v * COS_ELEV) / g_len / HEAD_SCALE
+    let pr = project3(pos)
+    let ok = facing > 0.06 && depth_at(rg, pr.x, pr.y, 1u32 << PART_SKULL.to_u32()) < pr.depth + depth_bias
+    DecalPt { u: pr.x, v: pr.y, f: facing, ok }
+}
+
+priv fn stroke_decal(canvas: u64, pts: [DecalPt], closed: bool, width: f64, min_w: f64, col: u32) needs { Win32 } {
+    let n = pts.len()
+    let sum_f: f64 = 0.0
+    let ok_n: u64 = 0
+    for i in 0..n {
+        if pts[i].ok { sum_f += pts[i].f; ok_n += 1 }
+    }
+    if ok_n < 2 { return }
+    let lw = std.f64.max(min_w, width * (0.45 + 0.55 * clamp_f64(sum_f / ok_n.to_f64() * 1.15, 0.0, 1.0)))
+    Win32.d2d_path_begin(canvas)
+    if closed && ok_n == n {
+        for i in 0..n {
+            if i == 0 { Win32.d2d_move_to(canvas, pts[i].u, pts[i].v) }
+            else { Win32.d2d_line_to(canvas, pts[i].u, pts[i].v) }
+        }
+        Win32.d2d_close_path(canvas)
+    } else {
+        let start: u64 = 0
+        if closed {
+            while start < n && pts[start].ok { start += 1 }
+            if start == n { start = 0 }
+        }
+        let pen = false
+        for i in 0..n {
+            let pt = pts[(start + i) % n]
+            if pt.ok {
+                if pen { Win32.d2d_line_to(canvas, pt.u, pt.v) }
+                else { Win32.d2d_move_to(canvas, pt.u, pt.v); pen = true }
+            } else {
+                pen = false
+            }
+        }
+    }
+    Win32.d2d_stroke(canvas, col, 1.0, lw)
+}
+
+pub struct BandPt {
+    pub k: f64
+    pub p: Vec3
+    pub t: Vec3
+    pub q: ProjPt
+    pub no: i32
+}
+
+priv fn eval_band_pt(rg: RigRenderer, s: (Vec3, Vec3, Vec3), k: f64, depth_tol: f64) -> BandPt {
+    let q = project3(s.0)
+    let no: i32 = if s.1.y * SIN_ELEV + s.1.z * COS_ELEV < -0.12 { 1 }
+        else if depth_at(rg, q.x, q.y, 0) > q.depth + depth_tol { 2 }
+        else { 0 }
+    BandPt { k, p: s.0, t: s.2, q, no }
+}
+
+priv fn flush_band_run(canvas: u64, mut bs: BandScratch, half_w: f64, taper: bool, cs: bool, ce: bool) needs { Win32 } {
+    let n = bs.run.len()
+    if n < 2 {
+        bs.run.clear()
+        return
+    }
+    bs.arc_l.clear()
+    bs.arc_l.push(0.0)
+    for i in 1..n {
+        bs.arc_l.push(bs.arc_l[i - 1] + std.f64.hypot(bs.run[i].q.x - bs.run[i - 1].q.x, bs.run[i].q.y - bs.run[i - 1].q.y))
+    }
+    let tot = bs.arc_l[n - 1]
+    let vis = smoothstep(half_w * 1.4, half_w * 4.0, tot)
+    let cap = half_w * 4.0
+    if vis > 0.05 {
+        bs.side_a.clear()
+        bs.side_b.clear()
+        for i in 0..n {
+            let s = bs.run[i]
+            let w = half_w * vis * (if taper { std.f64.pow(std.f64.max(0.0, 1.0 - s.k * s.k), 0.6) } else { 1.0 })
+            if taper && cs { w *= std.f64.sqrt(std.f64.min(1.0, bs.arc_l[i] / cap)) }
+            if taper && ce { w *= std.f64.sqrt(std.f64.min(1.0, (tot - bs.arc_l[i]) / cap)) }
+            let pa = project3(v3_add(s.p, s.t, w))
+            let pb = project3(v3_add(s.p, s.t, -w))
+            bs.side_a.push(Vec2 { x: pa.x, y: pa.y })
+            bs.side_b.push(Vec2 { x: pb.x, y: pb.y })
+        }
+        let side_a = bs.side_a.view_of()
+        let side_b = bs.side_b.view_of()
+        Win32.d2d_move_to(canvas, side_a[0].x, side_a[0].y)
+        for i in 1..n {
+            Win32.d2d_quad_to(canvas, side_a[i - 1].x, side_a[i - 1].y, (side_a[i - 1].x + side_a[i].x) * 0.5, (side_a[i - 1].y + side_a[i].y) * 0.5)
+        }
+        Win32.d2d_line_to(canvas, side_a[n - 1].x, side_a[n - 1].y)
+        Win32.d2d_line_to(canvas, side_b[n - 1].x, side_b[n - 1].y)
+        let bi = n - 1
+        while bi > 0 {
+            let nxt = bi - 1
+            Win32.d2d_quad_to(canvas, side_b[bi].x, side_b[bi].y, (side_b[bi].x + side_b[nxt].x) * 0.5, (side_b[bi].y + side_b[nxt].y) * 0.5)
+            bi -= 1
+        }
+        Win32.d2d_line_to(canvas, side_b[0].x, side_b[0].y)
+        Win32.d2d_close_path(canvas)
+    }
+    bs.run.clear()
+}
+
+priv fn draw_band(
+    rg: RigRenderer,
+    mut bs: BandScratch,
+    canvas: u64,
+    sample_fn: f64 -> (Vec3, Vec3, Vec3),
+    half_w: f64,
+    steps: i32,
+    depth_tol: f64,
+    taper: bool
+) needs { Win32 } {
+    bs.run.clear()
+    let cut_start = false
+    let has_prev = false
+    let prev = eval_band_pt(rg, sample_fn(-1.0), -1.0, depth_tol)
+    for idx in 0..=steps {
+        let kk = idx.to_f64() / steps.to_f64() * 2.0 - 1.0
+        let d = eval_band_pt(rg, sample_fn(kk), kk, depth_tol)
+        if d.no != 0 {
+            if has_prev && prev.no == 0 {
+                let lo = prev.clone()
+                let hi = d.clone()
+                for _ in 0i32..4 {
+                    let mk = (lo.k + hi.k) * 0.5
+                    let mid = eval_band_pt(rg, sample_fn(mk), mk, depth_tol)
+                    if mid.no != 0 { hi = mid } else { lo = mid }
+                }
+                bs.run.push(lo)
+                flush_band_run(canvas, mut bs, half_w, taper, cut_start, hi.no == 2)
+            }
+        } else {
+            if has_prev && prev.no != 0 {
+                let lo = d.clone()
+                let hi = prev.clone()
+                for _ in 0i32..4 {
+                    let mk = (lo.k + hi.k) * 0.5
+                    let mid = eval_band_pt(rg, sample_fn(mk), mk, depth_tol)
+                    if mid.no != 0 { hi = mid } else { lo = mid }
+                }
+                cut_start = hi.no == 2
+                bs.run.push(lo)
+            } else if !has_prev {
+                cut_start = false
+            }
+            bs.run.push(d.clone())
+        }
+        prev = d
+        has_prev = true
+    }
+    flush_band_run(canvas, mut bs, half_w, taper, cut_start, false)
+}
+
+priv fn ring_band(
+    rg: RigRenderer,
+    mut bs: BandScratch,
+    canvas: u64,
+    center: Vec3,
+    axis: Vec3,
+    up_hint: Vec3,
+    rad: f64,
+    span: f64,
+    half_w: f64,
+    steps: i32,
+    tol: f64,
+    taper: bool
+) needs { Win32 } {
+    let o = v3_nrm(v3_add(up_hint, axis, -v3_dot(up_hint, axis)), v3(0.0, 1.0, 0.0))
+    let ja = v3_cross(axis, o)
+    draw_band(rg, mut bs, canvas, { k: f64 =>
+        let ang = k * span
+        let ca = std.f64.cos(ang)
+        let sa = std.f64.sin(ang)
+        let n = v3_add(v3(o.x * ca, o.y * ca, o.z * ca), ja, sa)
+        (v3_add(center, n, rad), n, axis)
+    }, half_w, steps, tol, taper)
+}
+
+priv fn bez_tan3(a: Vec3, b: Vec3, c: Vec3, t: f64) -> Vec3 {
+    v3_nrm(v3_sub(v3_bez(a, b, c, std.f64.min(1.0, t + 0.05)), v3_bez(a, b, c, std.f64.max(0.0, t - 0.05))), v3(0.0, 0.0, 1.0))
+}
+
+priv fn skull_surface_pt(sk: Skeleton, f0: Vec3, f1: Vec3, f2: Vec3, az: f64, el: f64) -> (Vec3, Vec3) {
+    let u = SKULL_X * std.f64.sin(az)
+    let h = SKULL_Y * std.f64.cos(az) * std.f64.sin(el)
+    let ba = SKULL_Z * std.f64.cos(az) * std.f64.cos(el)
+    let o = u / (SKULL_X * SKULL_X)
+    let ja = h / (SKULL_Y * SKULL_Y)
+    let za = ba / (SKULL_Z * SKULL_Z)
+    let n = v3_nrm(v3_add(v3_add(v3(f0.x * o, f0.y * o, f0.z * o), f1, ja), f2, za), v3(0.0, 0.0, 1.0))
+    (head_pt(sk, u, h, ba), n)
+}
+
+priv fn draw_head_stripe(
+    rg: RigRenderer,
+    mut bs: BandScratch,
+    canvas: u64,
+    sk: Skeleton,
+    f0: Vec3,
+    f1: Vec3,
+    f2: Vec3,
+    a0: f64,
+    e0: f64,
+    a1: f64,
+    e1: f64,
+    w: f64,
+    st: i32
+) needs { Win32 } {
+    draw_band(rg, mut bs, canvas, { k: f64 =>
+        let za = (k + 1.0) * 0.5
+        let s0 = skull_surface_pt(sk, f0, f1, f2, mix(a0, a1, za), mix(e0, e1, za))
+        let s1 = skull_surface_pt(sk, f0, f1, f2, mix(a0, a1, za + 0.03), mix(e0, e1, za + 0.03))
+        (s0.0, s0.1, v3_nrm(v3_cross(v3_sub(s1.0, s0.0), s0.1), v3(1.0, 0.0, 0.0)))
+    }, w, st, 1.2, true)
+}
+
+priv fn draw_orange_stripes(rg: RigRenderer, mut bs: BandScratch, canvas: u64, sk: Skeleton, p: Pose, hi: bool) needs { Win32 } {
+    let steps: i32 = if hi { 28 } else { 16 }
+    Win32.d2d_path_begin(canvas)
+    let up = sk.up
+    let n_sc = clamp_f64(std.f64.pow(28.0 / std.f64.max(sk.sl, 8.0), 0.25), 0.93, 1.13)
+    let y = mix(14.8, 19.0, up) * n_sc
+    let mp = mix(14.4, 19.0, up) * n_sc
+    let d = mix(14.6, 16.4, up) * n_sc
+
+    // 5 spine tabby stripes.
+    let s_t: [f64; 5] = [-0.02, 0.24, 0.49, 0.74, 0.98]
+    let s_span: [f64; 5] = [1.5, 1.95, 1.5, 1.95, 1.45]
+    let s_w: [f64; 5] = [1.9, 2.1, 2.1, 2.1, 1.9]
+    for i in 0u64..5 {
+        let ct = s_t[i]
+        let pos = v3_bez(sk.pelvis, sk.mid, sk.chest, ct)
+        let rad = (1.0 - ct) * (1.0 - ct) * y + 2.0 * ct * (1.0 - ct) * mp + ct * ct * d
+        ring_band(rg, mut bs, canvas, pos, bez_tan3(sk.pelvis, sk.mid, sk.chest, clamp_f64(ct, 0.0, 1.0)), sk.back, rad, s_span[i], s_w[i], steps, 4.0, true)
+    }
+
+    // Leg tabby rings.
+    let legs: [SolvedLeg; 4] = [sk.leg_fl.clone(), sk.leg_fr.clone(), sk.leg_bl.clone(), sk.leg_br.clone()]
+    let leg_ts: [f64; 2] = [0.56, 0.86]
+    for li in 0u64..4 {
+        let lg = legs[li]
+        let oa = v3_lerp(lg.hip, if lg.front { sk.chest } else { sk.pelvis }, 0.22)
+        let h_dir = xf_dir(sk.xf, v3(lg.side, 0.0, 0.35))
+        let sa = v3(
+            lg.knee.x * 1.7 - (lg.hip.x + lg.paw.x) * 0.35,
+            lg.knee.y * 1.7 - (lg.hip.y + lg.paw.y) * 0.35,
+            lg.knee.z * 1.7 - (lg.hip.z + lg.paw.z) * 0.35
+        )
+        let q0 = if lg.front { 7.4 } else { mix(8.6, 12.0, up) }
+        let q1 = if lg.front { 6.4 } else { mix(7.2, 9.5, up) }
+        for ti in 0u64..2 {
+            let za = leg_ts[ti]
+            let rad = (1.0 - za) * (1.0 - za) * q0 + 2.0 * za * (1.0 - za) * q1 + za * za * 5.1
+            ring_band(rg, mut bs, canvas, v3_bez(oa, sa, lg.paw, za), bez_tan3(oa, sa, lg.paw, za), h_dir, rad, 1.35, 1.35, 10, 2.5, true)
+        }
+    }
+
+    // Tail rings.
+    let tail_cs: [f64; 4] = [2.5, 4.7, 6.9, 9.1]
+    for ti in 0u64..4 {
+        let ct = tail_cs[ti]
+        let idx = std.f64.floor(ct).to_u64()
+        let pos = v3_lerp(sk.tail[idx], sk.tail[idx + 1], ct - idx.to_f64())
+        let tan = v3_nrm(v3_sub(sk.tail[idx + 1], sk.tail[idx]), v3(0.0, 1.0, 0.0))
+        ring_band(rg, mut bs, canvas, pos, tan, v3(0.0, SIN_ELEV, COS_ELEV), tail_radius(ct), 1.75, 1.25, 10, 2.0, false)
+    }
+    Win32.d2d_fill(canvas, COL_ORANGE_STRIPE, 1.0, 0)
+
+    // Dark orange tail tip.
+    let tip_p = project3(sk.tail[TAIL_N])
+    if depth_at(rg, tip_p.x, tip_p.y, 1u32 << PART_TAIL.to_u32()) < tip_p.depth + 1.0 {
+        Win32.d2d_path_begin(canvas)
+        let tips: [f64; 3] = [10.9, 11.4, 12.0]
+        for ti in 0u64..3 {
+            let u = tips[ti]
+            let idx = if std.f64.floor(u).to_u64() >= TAIL_N { TAIL_N - 1 } else { std.f64.floor(u).to_u64() }
+            let pr = project3(v3_lerp(sk.tail[idx], sk.tail[idx + 1], u - idx.to_f64()))
+            let rr = tail_radius(u) + 0.9
+            Win32.d2d_move_to(canvas, pr.x + rr, pr.y)
+            Win32.d2d_arc(canvas, pr.x, pr.y, rr, 0.0, std.f64.TAU)
+            Win32.d2d_close_path(canvas)
+        }
+        Win32.d2d_fill(canvas, COL_ORANGE_STRIPE, 1.0, 0)
+    }
+
+    // Head cheek & forehead tabby stripes.
+    let f0 = v3_nrm(sk.hx, v3(1.0, 0.0, 0.0))
+    let f1 = v3_nrm(sk.hy, v3(0.0, 1.0, 0.0))
+    let f2 = v3_nrm(sk.hz, v3(0.0, 0.0, 1.0))
+
+    Win32.d2d_path_begin(canvas)
+    for si in 0i32..2 {
+        let s = if si == 0 { 1.0 } else { -1.0 }
+        draw_head_stripe(rg, mut bs, canvas, sk, f0, f1, f2, s * 0.98, 0.02, s * 1.5, -0.25, 1.25, 8)
+        draw_head_stripe(rg, mut bs, canvas, sk, f0, f1, f2, s * 0.94, -0.42, s * 1.42, -0.95, 1.2, 8)
+        draw_head_stripe(rg, mut bs, canvas, sk, f0, f1, f2, s * 0.36, 1.85, s * 0.42, 2.75, 1.5, 10)
+    }
+    draw_head_stripe(rg, mut bs, canvas, sk, f0, f1, f2, 0.0, 1.75, 0.0, 2.95, 1.7, 12)
+    Win32.d2d_fill(canvas, COL_ORANGE_STRIPE, 1.0, 0)
+
+    let fore_a = 1.0 - clamp_f64(p.spinner.alpha, 0.0, 1.0)
+    if fore_a > 0.01 {
+        let prev_a = Win32.d2d_get_alpha(canvas)
+        Win32.d2d_set_alpha(canvas, prev_a * fore_a)
+        Win32.d2d_path_begin(canvas)
+        draw_head_stripe(rg, mut bs, canvas, sk, f0, f1, f2, 0.0, 0.62, 0.0, 1.6, 1.7, 12)
+        draw_head_stripe(rg, mut bs, canvas, sk, f0, f1, f2, 0.27, 0.68, 0.3, 1.5, 1.5, 12)
+        draw_head_stripe(rg, mut bs, canvas, sk, f0, f1, f2, -0.27, 0.68, -0.3, 1.5, 1.5, 12)
+        Win32.d2d_fill(canvas, COL_ORANGE_STRIPE, 1.0, 0)
+        Win32.d2d_set_alpha(canvas, prev_a)
+    }
+}
+
+priv fn draw_face(rg: RigRenderer, canvas: u64, sk: Skeleton, p: Pose, coat: Coat, px_scale: f64, hi: bool) needs { Win32 } {
+    let min_w = 0.95 / px_scale
+    let base_a = Win32.d2d_get_alpha(canvas)
+    let open = clamp_f64(p.eyes.open, 0.0, 1.25)
+    let happy = clamp_f64(p.eyes.happy, 0.0, 1.0)
+    let dizzy = clamp_f64(p.eyes.dizzy, 0.0, 1.0)
+    let is_orange = coat.is_orange()
+    let eye_col = if is_orange { COL_ORANGE_EYE } else { COL_AMBER }
+    let buf: [DecalPt; 45] = [DecalPt {}; 45]
+    let lid_col = if is_orange { COL_ORANGE_LID } else { COL_AMBER }
+
+    for si in 0i32..2 {
+        let j = if si == 0 { 1.0 } else { -1.0 }
+        let az = j * EYE_AZ + clamp_f64(p.eyes.look_x, -1.0, 1.0) * 0.09
+        let el = EYE_EL + clamp_f64(p.eyes.look_y, -1.0, 1.0) * 0.09
+        let ctr = skull_decal(rg, sk, az, el, 0.3, 0.0, 0.0)
+        let vis = smoothstep(0.08, 0.26, ctr.f)
+        if vis <= 0.0 { continue }
+        Win32.d2d_set_alpha(canvas, base_a * vis)
+        let shut = std.f64.max(happy, 1.0 - smoothstep(0.3, 0.55, open))
+        let col = if dizzy > 0.5 || shut > 0.5 { lid_col } else { eye_col }
+
+        if dizzy > 0.5 {
+            let n_pts: i32 = if hi { 44 } else { 30 }
+            let ph = p.eyes.phase * j
+            let r_max = EYE_R + 0.5
+            for i in 0..=n_pts {
+                let u = i.to_f64() / n_pts.to_f64()
+                let ang = u * std.f64.TAU * 2.15 + ph
+                let rad = r_max * (0.06 + 0.94 * u)
+                buf[i.to_u64()] = skull_decal(rg, sk, az, el, 0.3, std.f64.cos(ang) * rad * j, std.f64.sin(ang) * rad)
+            }
+            stroke_decal(canvas, buf[0..(n_pts.to_u64() + 1)], false, EYE_W * 0.92, min_w, col)
+        } else {
+            let g_rad = EYE_R * mix(1.0, 0.75, dizzy * 2.0)
+            let n_pts: i32 = if hi { 40 } else { 26 }
+            let h = std.f64.min(open, 1.0)
+            let ba = if h > 0.12 { mix(0.3, 1.0, (h - 0.12) / 0.88) } else { mix(-0.5, 0.3, h / 0.12) }
+            let lo = mix(-0.5, -1.0, std.f64.min(1.0, h / 0.3))
+            let ja = 0.16 * smoothstep(0.0, 0.3, h) * (1.0 - smoothstep(0.45, 0.95, h)) * (1.0 - happy) * j
+            if open > 1.0 { ba = open; lo = -open }
+            ba = mix(ba, 0.62, happy)
+            lo = mix(lo, 0.62, happy)
+            let za = mix(mix(1.2, 0.0, h), -2.0, happy)
+            let rx_scale = mix(1.0, 1.04, std.f64.max(happy, 1.0 - h))
+            for i in 0..n_pts {
+                let ang = i.to_f64() / n_pts.to_f64() * std.f64.TAU
+                let sa = std.f64.sin(ang)
+                let ca = std.f64.cos(ang)
+                let lx = ca * g_rad * rx_scale
+                let ly = za + g_rad * ((if sa > 0.0 { ba * sa } else { -lo * sa }) - (if sa > 0.0 { ja * ca * sa } else { 0.0 }))
+                buf[i.to_u64()] = skull_decal(rg, sk, az, el, 0.3, lx, ly)
+            }
+            let pts = buf[0..n_pts.to_u64()]
+            if is_orange && shut <= 0.5 {
+                let ok_cnt: u64 = 0
+                Win32.d2d_path_begin(canvas)
+                for i in 0..pts.len() {
+                    if pts[i].ok {
+                        if ok_cnt == 0 { Win32.d2d_move_to(canvas, pts[i].u, pts[i].v) }
+                        else { Win32.d2d_line_to(canvas, pts[i].u, pts[i].v) }
+                        ok_cnt += 1
+                    }
+                }
+                if ok_cnt > 5 {
+                    Win32.d2d_close_path(canvas)
+                    Win32.d2d_fill(canvas, COL_ORANGE_PUPIL, 1.0, 0)
+                }
+            }
+            stroke_decal(canvas, pts, true, EYE_W * mix(1.0, 1.12, happy), min_w, col)
+        }
+    }
+    Win32.d2d_set_alpha(canvas, base_a)
+
+    // Open Meow mouth (throat + tongue + tiny fangs).
+    let mouth_o = clamp_f64(p.mouth_open, 0.0, 1.15)
+    if mouth_o > 0.03 {
+        let ctr = skull_decal(rg, sk, 0.0, -0.3, 0.6, 0.0, 0.0)
+        let w = smoothstep(0.06, 0.24, ctr.f)
+        if w > 0.0 {
+            let y_w = mix(2.8, 8.0, std.f64.sqrt(std.f64.min(1.0, mouth_o)))
+            let n_h = 12.5 * mouth_o
+            let v0 = 3.2
+            let d_n: i32 = if hi { 36 } else { 22 }
+            Win32.d2d_set_alpha(canvas, base_a * w)
+
+            // Throat
+            let ok_m: u64 = 0
+            Win32.d2d_path_begin(canvas)
+            for i in 0..d_n {
+                let ang = i.to_f64() / d_n.to_f64() * std.f64.TAU
+                let sa = std.f64.sin(ang)
+                let lx = std.f64.cos(ang) * y_w * (if sa < 0.0 { 1.0 - 0.1 * sa * sa } else { 1.0 })
+                let ly = v0 - 1.6 * mouth_o + sa * (if sa > 0.0 { 2.2 * mouth_o } else { n_h })
+                let pt = skull_decal(rg, sk, 0.0, -0.3, 0.6, lx, ly)
+                if pt.ok {
+                    if ok_m == 0 { Win32.d2d_move_to(canvas, pt.u, pt.v) } else { Win32.d2d_line_to(canvas, pt.u, pt.v) }
+                    ok_m += 1
+                }
+            }
+            if ok_m >= 3 {
+                Win32.d2d_close_path(canvas)
+                Win32.d2d_fill(canvas, if is_orange { COL_MOUTH_ORANGE } else { COL_MOUTH_BLACK }, 1.0, 0)
+            }
+
+            // Tongue
+            let ok_t: u64 = 0
+            Win32.d2d_path_begin(canvas)
+            for i in 0..d_n {
+                let ang = i.to_f64() / d_n.to_f64() * std.f64.TAU
+                let sa = std.f64.sin(ang)
+                let lx = std.f64.cos(ang) * y_w * 0.62
+                let ly = v0 - 1.6 * mouth_o - n_h * 0.72 + sa * n_h * (if sa > 0.0 { 0.26 } else { 0.2 })
+                let pt = skull_decal(rg, sk, 0.0, -0.3, 0.6, lx, ly)
+                if pt.ok {
+                    if ok_t == 0 { Win32.d2d_move_to(canvas, pt.u, pt.v) } else { Win32.d2d_line_to(canvas, pt.u, pt.v) }
+                    ok_t += 1
+                }
+            }
+            if ok_t >= 3 {
+                Win32.d2d_close_path(canvas)
+                Win32.d2d_fill(canvas, COL_TONGUE, 1.0, 0)
+            }
+
+            // Fangs
+            if mouth_o > 0.35 {
+                for si in 0i32..2 {
+                    let s = if si == 0 { 1.0 } else { -1.0 }
+                    let p0 = skull_decal(rg, sk, 0.0, -0.3, 0.6, s * y_w * 0.74, v0 - 0.5 * mouth_o)
+                    let p1 = skull_decal(rg, sk, 0.0, -0.3, 0.6, s * y_w * 0.34, v0 + 0.3 * mouth_o)
+                    let p2 = skull_decal(rg, sk, 0.0, -0.3, 0.6, s * y_w * 0.52, v0 - 4.2 * mouth_o)
+                    if p0.ok && p1.ok && p2.ok {
+                        Win32.d2d_path_begin(canvas)
+                        Win32.d2d_move_to(canvas, p0.u, p0.v)
+                        Win32.d2d_line_to(canvas, p1.u, p1.v)
+                        Win32.d2d_line_to(canvas, p2.u, p2.v)
+                        Win32.d2d_close_path(canvas)
+                        Win32.d2d_fill(canvas, COL_WHITE, 1.0, 0)
+                    }
+                }
+            }
+            Win32.d2d_set_alpha(canvas, base_a)
+        }
+    }
+}
+
+/// Periodic sliding max (dilate) or min (erode) with radius `rad`.
+priv fn morph_weights(mut dst: [f64], src: [f64], rad: u64, take_max: bool) {
+    let n = src.len()
+    if dst.len() != n { return }
+    for s in 0..n {
+        let acc = src[s]
+        let idx = (s + n * 4 - rad) % n
+        for _ in 0..(2 * rad + 1) {
+            let v = src[idx]
+            if (v > acc) == take_max && v != acc { acc = v }
+            idx = if idx + 1 == n { 0 } else { idx + 1 }
+        }
+        dst[s] = acc
+    }
+}
+
+/// Periodic box average with radius `rad`.
+priv fn box_weights(mut dst: [f64], src: [f64], rad: u64) {
+    let n = src.len()
+    if dst.len() != n { return }
+    let denom = (2 * rad + 1).to_f64()
+    for s in 0..n {
+        let acc: f64 = 0.0
+        let idx = (s + n * 4 - rad) % n
+        for _ in 0..(2 * rad + 1) {
+            acc += src[idx]
+            idx = if idx + 1 == n { 0 } else { idx + 1 }
+        }
+        dst[s] = acc / denom
+    }
+}
+
+priv fn reset_f64(mut v: Vec<f64>, n: u64) {
+    v.clear()
+    for _ in 0..n { v.push(0.0) }
+}
+
+priv fn draw_rim(mut rg: RigRenderer, canvas: u64, px_scale: f64, sk: Skeleton, coat: Coat) needs { Win32 } {
+    let width = std.f64.max(0.85, 1.0 / px_scale)
+    let rim_col = if coat.is_orange() { COL_ORANGE_RIM } else { COL_RIM_BLACK }
+    let tip_l = project3(sk.ear_l_tip)
+    let tip_r = project3(sk.ear_r_tip)
+    let cap = rg.grid_cap
+    let cells = rg.gw * rg.gh
+    let contours = std.mem.replace(mut rg.contours, ContourSet { pts: [], ends: [] })
+    let rim = std.mem.replace(mut rg.rim, RimScratch { w: [], tmp: [], nx: [], ny: [] })
+
+    Win32.d2d_path_begin(canvas)
+    for ci in 0..rg.chains.len() {
+        let ch = rg.chains[ci]
+        if ch.rim == 0 { continue }
+        let r_bit: u32 = 1u32 << ch.part.to_u32()
+        let mask: u32 = if ch.rim == 1 { r_bit }
+            else if ch.rim == 2 { r_bit | (1u32 << PART_EAR_L.to_u32()) | (1u32 << PART_EAR_R.to_u32()) }
+            else { r_bit | (1u32 << PART_SKULL.to_u32()) }
+        let w_lo = if ch.rim == 3 { 5.0 } else if ch.rim == 2 { 0.8 } else { 0.6 }
+        let w_hi = if ch.rim == 3 { 14.0 } else if ch.rim == 2 { 5.0 } else { 3.6 }
+        let bb = part_bbox(rg, ch.part)
+        let plane = ch.part.to_u64() * cap
+        trace_contours(
+            mut contours, mut rg.edges, rg.parts_sdf.view_of()[plane..(plane + cells)],
+            rg.gw, rg.gx, rg.gy, rg.gs, 0.0, 3, bb
+        )
+
+        let from: u64 = 0
+        for k in 0..contours.ends.len() {
+            let pts = contours.pts.view_of()[from..contours.ends[k]]
+            from = contours.ends[k]
+            let d_n = pts.len() / 2
+            if d_n < 6 { continue }
+            reset_f64(mut rim.w, d_n)
+            reset_f64(mut rim.tmp, d_n)
+            reset_f64(mut rim.nx, d_n)
+            reset_f64(mut rim.ny, d_n)
+            let any_hit = false
+
+            for s in 0..d_n {
+                let s_m = (s + d_n - 2) % d_n
+                let s_p = (s + 2) % d_n
+                let tx = pts[s_p * 2] - pts[s_m * 2]
+                let ty = pts[s_p * 2 + 1] - pts[s_m * 2 + 1]
+                let tl = std.f64.hypot(tx, ty)
+                let inv = if tl > 0.0 { 1.0 / tl } else { 1.0 }
+                let nx = ty * inv
+                let ny = -tx * inv
+                rim.nx[s] = nx
+                rim.ny[s] = ny
+                let hx = pts[s * 2]
+                let hy = pts[s * 2 + 1]
+
+                // Points on the outer silhouette or an ear tip never get a rim, so skip their depth query.
+                let gx_i = clamp_f64(std.f64.round((hx - rg.gx) / rg.gs), 0.0, (rg.gw - 1).to_f64()).to_u64()
+                let gy_i = clamp_f64(std.f64.round((hy - rg.gy) / rg.gs), 0.0, (rg.gh - 1).to_f64()).to_u64()
+                let inside_w = smoothstep(0.8, 2.6, -rg.sum_sdf[gy_i * rg.gw + gx_i])
+                if inside_w <= 0.0 { continue }
+                let ear_fade: f64 = if ch.rim == 3 {
+                    let tip = if ch.part == PART_EAR_L { tip_l } else { tip_r }
+                    1.0 - smoothstep(7.0, 15.0, std.f64.hypot(hx - tip.x, hy - tip.y))
+                } else { 1.0 }
+                if ear_fade <= 0.0 { continue }
+
+                let z_sum: f64 = 0.0
+                let w_sum: f64 = 0.0
+                for ia in ch.a..=ch.b {
+                    let dx = hx - rg.vx[ia]
+                    let dy = hy - rg.vy[ia]
+                    let od = std.f64.sqrt(dx * dx + dy * dy) - rg.rad_avg[ia]
+                    if od > 12.0 { continue }
+                    let sw = if od > 0.0 { std.f64.exp(-od / 1.5) } else { 1.0 }
+                    z_sum += sw * (rg.vz[ia] + rg.wv[ia] * dx + rg.hv[ia] * dy)
+                    w_sum += sw
+                }
+                if w_sum < 1e-9 { continue }
+                let z_self = z_sum / w_sum
+                let z_behind = depth_at(rg, hx + nx * 0.6, hy + ny * 0.6, mask)
+                if z_behind > -1e8 && z_behind < z_self + 0.4 {
+                    let val = smoothstep(w_lo, w_hi, z_self - z_behind) * inside_w * ear_fade
+                    if val > 0.0 {
+                        rim.w[s] = val
+                        any_hit = true
+                    }
+                }
+            }
+            if !any_hit { continue }
+
+            // Morphological close + open + 2x box smooth on rim weight.
+            let rad_k = std.f64.max(1.0, std.f64.round(2.6 / rg.gs)).to_u64()
+            morph_weights(mut rim.tmp.slice_mut(0, d_n), rim.w.view_of(), rad_k, true)
+            morph_weights(mut rim.w.slice_mut(0, d_n), rim.tmp.view_of(), rad_k, false)
+            morph_weights(mut rim.tmp.slice_mut(0, d_n), rim.w.view_of(), rad_k, false)
+            morph_weights(mut rim.w.slice_mut(0, d_n), rim.tmp.view_of(), rad_k, true)
+            box_weights(mut rim.tmp.slice_mut(0, d_n), rim.w.view_of(), rad_k)
+            box_weights(mut rim.w.slice_mut(0, d_n), rim.tmp.view_of(), rad_k)
+            let weight = rim.w.view_of()
+
+            let v0: u64 = 0
+            while v0 < d_n && weight[v0] > 0.04 { v0 += 1 }
+            if v0 == d_n { v0 = 0 }
+            let s: u64 = 0
+            while s < d_n {
+                if weight[(v0 + s) % d_n] <= 0.04 { s += 1; continue }
+                let d_end = s
+                let seg_len: f64 = 0.0
+                let peak: f64 = 0.0
+                while d_end < d_n && weight[(v0 + d_end) % d_n] > 0.04 {
+                    let g0 = (v0 + d_end) % d_n
+                    let g1 = (g0 + 1) % d_n
+                    seg_len += std.f64.hypot(pts[g1 * 2] - pts[g0 * 2], pts[g1 * 2 + 1] - pts[g0 * 2 + 1])
+                    peak = std.f64.max(peak, weight[g0])
+                    d_end += 1
+                }
+                if seg_len > 9.0 && peak > 0.45 {
+                    for g in s..d_end {
+                        let u = (v0 + g) % d_n
+                        if g == s { Win32.d2d_move_to(canvas, pts[u * 2], pts[u * 2 + 1]) }
+                        else { Win32.d2d_line_to(canvas, pts[u * 2], pts[u * 2 + 1]) }
+                    }
+                    let g = d_end
+                    while g > s {
+                        g -= 1
+                        let u = (v0 + g) % d_n
+                        let h = weight[u] * width
+                        Win32.d2d_line_to(canvas, pts[u * 2] - rim.nx[u] * h, pts[u * 2 + 1] - rim.ny[u] * h)
+                    }
+                    Win32.d2d_close_path(canvas)
+                }
+                s = d_end
+            }
+        }
+    }
+    Win32.d2d_fill(canvas, rim_col, 1.0, 0)
+    rg.contours = move contours
+    rg.rim = move rim
+}
+
+priv fn hash_noise(e: f64) -> f64 {
+    let r = std.f64.sin(e * 127.1 + 3.7) * 43758.5453
+    (r - std.f64.floor(r)) * 2.0 - 1.0
+}
+
+priv fn sample_ink_pt(gx: f64, gy: f64, rx: f64, ry: f64, seed: f64, wobble: f64, exp_p: f64, ang: f64) -> Vec2 {
+    let co = std.f64.cos(ang)
+    let si = std.f64.sin(ang)
+    let r = 1.0 + wobble * (std.f64.sin(2.0 * ang + seed) * 0.5 + std.f64.sin(3.0 * ang + seed * 1.7) * 0.35 + std.f64.sin(5.0 * ang + seed * 2.3) * 0.18)
+    let sx = if co >= 0.0 { 1.0 } else { -1.0 }
+    let sy = if si >= 0.0 { 1.0 } else { -1.0 }
+    Vec2 {
+        x: gx + sx * std.f64.pow(std.f64.abs(co), exp_p) * rx * r
+        y: gy + sy * std.f64.pow(std.f64.abs(si), exp_p) * ry * r
+    }
+}
+
+priv fn draw_ink_bubble(canvas: u64, gx: f64, gy: f64, rx: f64, ry: f64, seed: f64, wobble: f64, overlap: f64, stroke_w: f64, c_scale: f64) needs { Win32 } {
+    let steps: i32 = if rx > 9.0 * c_scale { 64 } else { 24 }
+    let ea = -2.2
+    let exp_p = if rx > 9.0 * c_scale { 0.86 } else { 1.0 }
+    Win32.d2d_path_begin(canvas)
+    for i in 0..steps {
+        let pt = sample_ink_pt(gx, gy, rx, ry, seed, wobble, exp_p, ea + i.to_f64() / steps.to_f64() * std.f64.TAU)
+        if i == 0 { Win32.d2d_move_to(canvas, pt.x, pt.y) } else { Win32.d2d_line_to(canvas, pt.x, pt.y) }
+    }
+    Win32.d2d_close_path(canvas)
+    Win32.d2d_fill(canvas, COL_WHITE, 1.0, 0)
+    if rx < 9.0 * c_scale {
+        Win32.d2d_stroke(canvas, COL_WHITE, 1.0, stroke_w + 3.0 * c_scale)
+    }
+
+    Win32.d2d_path_begin(canvas)
+    for i in 0..=steps {
+        let q = i.to_f64() / steps.to_f64()
+        let pt = sample_ink_pt(gx, gy, rx, ry, seed, wobble, exp_p, ea + q * (std.f64.TAU + overlap))
+        let fq = 1.0 + wobble * 1.5 * (smoothstep(0.8, 1.0, q) - smoothstep(0.86, 1.0, 1.0 - q) * 0.5)
+        let px = gx + (pt.x - gx) * fq
+        let py = gy + (pt.y - gy) * fq
+        if i == 0 { Win32.d2d_move_to(canvas, px, py) } else { Win32.d2d_line_to(canvas, px, py) }
+    }
+    Win32.d2d_stroke(canvas, COL_INK, 1.0, stroke_w)
+}
+
+priv fn draw_meow_stroke(canvas: u64, pts: [Vec2], cx: f64, cy: f64, half_w: f64, off_y: f64, co: f64, si: f64, c_scale: f64, is_o: bool, seed_base: f64, width: f64) needs { Win32 } {
+    if pts.len() < 2 || pts.len() > 9 { return }
+    let buf: [Vec2; 9] = [Vec2 {}; 9]
+    for i in 0..pts.len() {
+        let eq = seed_base + i.to_f64()
+        let lx = (pts[i].x - half_w + hash_noise(eq) * 0.32) * c_scale
+        let ly = (pts[i].y - 5.0 + hash_noise(eq + 0.5) * 0.32) * c_scale
+        buf[i] = Vec2 {
+            x: cx + half_w * c_scale + lx * co - ly * si
+            y: cy + off_y * c_scale + lx * si + ly * co
+        }
+    }
+    let world = buf[0..pts.len()]
+    Win32.d2d_path_begin(canvas)
+    Win32.d2d_move_to(canvas, world[0].x, world[0].y)
+    for i in 1..world.len() {
+        let s0 = world[i - 1]
+        let s1 = world[i]
+        if is_o && i + 1 < world.len() {
+            let s2 = world[i + 1]
+            Win32.d2d_quad_to(canvas, s1.x, s1.y, (s1.x + s2.x) * 0.5, (s1.y + s2.y) * 0.5)
+        } else {
+            let eq = 0.045 * hash_noise(seed_base * 0.3 + i.to_f64())
+            Win32.d2d_quad_to(canvas, (s0.x + s1.x) * 0.5 - (s1.y - s0.y) * eq, (s0.y + s1.y) * 0.5 + (s1.x - s0.x) * eq, s1.x, s1.y)
+        }
+    }
+    Win32.d2d_stroke(canvas, COL_INK, 1.0, width)
+}
+
+priv fn draw_meow_bubble(canvas: u64, sk: Skeleton, fx: FxPose, base_a: f64) needs { Win32 } {
+    let loud = clamp_f64(fx.loud, 0.0, 1.0)
+    let meow = clamp_f64(fx.meow, 0.0, 1.0)
+    let has_bang = loud > 0.5
+    let m_gap = 3.1
+    let w_boil = fx.boil * 31.0
+    let c_sc = mix(0.72, 1.0, loud) * mix(0.35, 1.0, meow)
+    let word_w = 10.6 + 6.6 + 9.4 + 12.0 + 3.0 * m_gap + (if has_bang { 1.2 + m_gap } else { 0.0 })
+    let rx = (word_w * 0.5 + 10.5) * c_sc
+    let ry = 13.6 * c_sc
+    let head_p = project3(sk.head)
+    let side = clamp_f64(sk.hz.x / HEAD_SCALE * 1.5, -1.0, 1.0)
+    let bx = head_p.x + side * 24.0
+    let by = head_p.y - 53.5 - 4.0 * loud
+
+    Win32.d2d_set_alpha(canvas, base_a * smoothstep(0.05, 0.4, meow))
+    let v = head_p.x + side * 5.0
+    let s = bx + clamp_f64((v - bx) * 0.55, -rx * 0.62, rx * 0.62)
+    let d = ry * std.f64.sqrt(std.f64.max(0.0, 1.0 - ((s - bx) / rx) * ((s - bx) / rx))) + 1.2 * c_sc
+    let dx = clamp_f64(v - s, -8.0, 8.0) * c_sc
+
+    draw_ink_bubble(canvas, s + dx * 0.35, by + d + 4.6 * c_sc, 3.9 * c_sc, 3.0 * c_sc, 1.3 + w_boil, 0.1, 0.4, 1.7 * c_sc, c_sc)
+    draw_ink_bubble(canvas, s + dx, by + d + 11.2 * c_sc, 2.2 * c_sc, 1.8 * c_sc, 4.1 + w_boil, 0.1, 0.4, 1.4 * c_sc, c_sc)
+    draw_ink_bubble(canvas, bx, by, rx, ry, 0.6 + w_boil * 0.4, 0.045, 0.3, 3.0 * c_sc, c_sc)
+
+    let cur_x = bx - word_w * 0.5 * c_sc
+    // M
+    let ang0 = (-7.0 + 1.6 * hash_noise(w_boil)) * DEG
+    draw_meow_stroke(canvas, [Vec2 { x: 0.2, y: 10.3 }, Vec2 { x: 0.9, y: 0.1 }, Vec2 { x: 4.7, y: 6.6 }, Vec2 { x: 8.5, y: -0.3 }, Vec2 { x: 9.5, y: 10.0 }], cur_x, by, 5.3, 0.7, std.f64.cos(ang0), std.f64.sin(ang0), c_sc, false, w_boil, (2.45 + 0.35 * hash_noise(0.0)) * c_sc)
+    cur_x += (10.6 + m_gap) * c_sc
+    // E
+    let ang1 = (4.0 + 1.6 * hash_noise(1.0 + w_boil)) * DEG
+    let c1 = std.f64.cos(ang1)
+    let s1 = std.f64.sin(ang1)
+    draw_meow_stroke(canvas, [Vec2 { x: 6.3, y: 0.2 }, Vec2 { x: 0.5, y: 0.0 }, Vec2 { x: 0.0, y: 9.8 }, Vec2 { x: 6.6, y: 10.1 }], cur_x, by, 3.3, -0.8, c1, s1, c_sc, false, 40.0 + w_boil, (2.45 + 0.35 * hash_noise(3.0)) * c_sc)
+    draw_meow_stroke(canvas, [Vec2 { x: -0.3, y: 5.1 }, Vec2 { x: 5.3, y: 4.6 }], cur_x, by, 3.3, -0.8, c1, s1, c_sc, false, 49.0 + w_boil, (2.45 + 0.35 * hash_noise(4.0)) * c_sc)
+    cur_x += (6.6 + m_gap) * c_sc
+    // O
+    let ang2 = (-3.0 + 1.6 * hash_noise(2.0 + w_boil)) * DEG
+    draw_meow_stroke(canvas, [Vec2 { x: 5.4, y: -0.2 }, Vec2 { x: 1.5, y: 0.9 }, Vec2 { x: -0.1, y: 5.2 }, Vec2 { x: 1.8, y: 9.4 }, Vec2 { x: 5.2, y: 10.1 }, Vec2 { x: 8.8, y: 8.0 }, Vec2 { x: 9.3, y: 4.0 }, Vec2 { x: 7.3, y: 0.6 }, Vec2 { x: 4.0, y: 0.1 }], cur_x, by, 4.7, 0.5, std.f64.cos(ang2), std.f64.sin(ang2), c_sc, true, 80.0 + w_boil, (2.45 + 0.35 * hash_noise(6.0)) * c_sc)
+    cur_x += (9.4 + m_gap) * c_sc
+    // W
+    let ang3 = (6.0 + 1.6 * hash_noise(3.0 + w_boil)) * DEG
+    draw_meow_stroke(canvas, [Vec2 { x: 0.0, y: -0.2 }, Vec2 { x: 2.8, y: 10.1 }, Vec2 { x: 6.0, y: 2.6 }, Vec2 { x: 8.9, y: 9.8 }, Vec2 { x: 12.1, y: -0.6 }], cur_x, by, 6.0, -0.3, std.f64.cos(ang3), std.f64.sin(ang3), c_sc, false, 120.0 + w_boil, (2.45 + 0.35 * hash_noise(9.0)) * c_sc)
+    cur_x += (12.0 + m_gap) * c_sc
+    // !
+    if has_bang {
+        let ang4 = (9.0 + 1.6 * hash_noise(4.0 + w_boil)) * DEG
+        let c4 = std.f64.cos(ang4)
+        let s4 = std.f64.sin(ang4)
+        draw_meow_stroke(canvas, [Vec2 { x: 0.9, y: -0.9 }, Vec2 { x: 0.4, y: 6.3 }], cur_x, by, 0.6, -0.9, c4, s4, c_sc, false, 160.0 + w_boil, (2.45 + 0.35 * hash_noise(12.0)) * c_sc)
+        draw_meow_stroke(canvas, [Vec2 { x: 0.1, y: 9.7 }, Vec2 { x: 0.4, y: 10.0 }], cur_x, by, 0.6, -0.9, c4, s4, c_sc, false, 169.0 + w_boil, (2.45 + 0.35 * hash_noise(13.0)) * c_sc)
+    }
+}
+
+priv fn draw_impact_burst(canvas: u64, amt: f64, foot: Vec3, wide: bool, ang_base: f64, root_y: f64, base_a: f64) needs { Win32 } {
+    if amt < 0.01 { return }
+    let s_rad = (if wide { 17.0 } else { 11.0 }) + (1.0 - amt) * 7.0
+    let d_len = (3.0 + 5.0 * amt) * (if wide { 1.15 } else { 1.0 })
+    Win32.d2d_set_alpha(canvas, base_a * clamp_f64(amt * 1.8, 0.0, 1.0))
+    Win32.d2d_path_begin(canvas)
+    for gi in 0i32..5 {
+        let g = gi - 2
+        let u = ang_base + g.to_f64() * 0.62
+        let h_mul = if (g & 1) != 0 { 0.6 } else { 1.0 }
+        let su = std.f64.sin(u)
+        let cu = std.f64.cos(u)
+        Win32.d2d_move_to(canvas, foot.x + su * s_rad, (foot.z + cu * s_rad) * SIN_ELEV - root_y * COS_ELEV)
+        Win32.d2d_line_to(canvas, foot.x + su * (s_rad + d_len * h_mul), (foot.z + cu * (s_rad + d_len * h_mul)) * SIN_ELEV - root_y * COS_ELEV)
+    }
+    Win32.d2d_stroke(canvas, COL_STICKER, 1.0, 4.4)
+    Win32.d2d_stroke(canvas, 0x2B2B2B, 1.0, 2.0)
+}
+
+priv fn draw_fx(canvas: u64, sk: Skeleton, p: Pose, is_front: bool) needs { Win32 } {
+    let fx = p.fx
+    if !(fx.zzz > 0.01 || fx.hearts > 0.01 || fx.stars > 0.01 || fx.impact_l > 0.01 || fx.impact_r > 0.01 || fx.purr > 0.01 || fx.meow > 0.01) {
+        return
+    }
+    let m = frac(fx.phase)
+    let head_p = project3(sk.head)
+    let base_a = Win32.d2d_get_alpha(canvas)
+    Win32.d2d_save(canvas)
+
+    // Orbiting dizzy stars (back & front split by head.z).
+    if fx.stars > 0.01 {
+        let rad = 24.0 * (0.7 + 0.3 * fx.stars)
+        let fy = sk.head.y + 40.0
+        for s_i in 0i32..5 {
+            let ang = (s_i.to_f64() / 5.0 + m) * std.f64.TAU
+            let sp = v3(sk.head.x + std.f64.cos(ang) * rad, fy + 1.5 * std.f64.sin(ang * 2.0), sk.head.z + std.f64.sin(ang) * rad)
+            let in_back = sp.z < sk.head.z
+            if in_back == is_front { continue }
+            let pr = project3(sp)
+            let star_r = 4.1 * (0.85 + 0.15 * (sp.z - sk.head.z) / rad) * mix(0.4, 1.0, fx.stars)
+            Win32.d2d_set_alpha(canvas, base_a * clamp_f64(fx.stars * 1.5, 0.0, 1.0))
+            Win32.d2d_path_begin(canvas)
+            for g in 0i32..10 {
+                let u = -std.f64.HALF_PI + g.to_f64() * std.f64.PI / 5.0
+                let h = if (g & 1) != 0 { star_r * 0.52 } else { star_r }
+                let px = pr.x + std.f64.cos(u) * h
+                let py = pr.y + std.f64.sin(u) * h
+                if g == 0 { Win32.d2d_move_to(canvas, px, py) } else { Win32.d2d_line_to(canvas, px, py) }
+            }
+            Win32.d2d_close_path(canvas)
+            Win32.d2d_stroke(canvas, COL_STICKER, 1.0, 2.6)
+            Win32.d2d_fill(canvas, COL_AMBER, 1.0, 0)
+        }
+    }
+
+    // Sleep Zzz (front).
+    if is_front && fx.zzz > 0.01 {
+        for y in 0i32..3 {
+            let n = frac(m + y.to_f64() / 3.0)
+            let f = smoothstep(0.0, 0.18, n) * (1.0 - smoothstep(0.72, 1.0, n)) * fx.zzz
+            if f < 0.02 { continue }
+            let sz = mix(2.4, 5.4, n)
+            let sx = head_p.x + 17.0 + n * 17.0 + std.f64.sin(n * 7.0) * 2.2
+            let sy = head_p.y - 20.0 - n * 30.0
+            let rot = -0.14 + 0.1 * std.f64.sin(n * 6.0)
+            let lw = mix(1.5, 2.2, n)
+            Win32.d2d_set_alpha(canvas, base_a * f)
+            Win32.d2d_save(canvas)
+            Win32.d2d_translate(canvas, sx, sy)
+            Win32.d2d_rotate(canvas, rot)
+            Win32.d2d_path_begin(canvas)
+            Win32.d2d_move_to(canvas, -sz * 0.8, -sz)
+            Win32.d2d_line_to(canvas, sz * 0.8, -sz)
+            Win32.d2d_line_to(canvas, -sz * 0.8, sz)
+            Win32.d2d_line_to(canvas, sz * 0.8, sz)
+            Win32.d2d_stroke(canvas, COL_STICKER, 1.0, lw + 2.6)
+            Win32.d2d_stroke(canvas, 0x3A3A3A, 1.0, lw)
+            Win32.d2d_restore(canvas)
+        }
+    }
+
+    // Floating hearts during purr360 (front).
+    if is_front && fx.hearts > 0.01 {
+        for y in 0i32..3 {
+            let n = frac(m + y.to_f64() / 3.0)
+            let f = smoothstep(0.0, 0.15, n) * (1.0 - smoothstep(0.7, 1.0, n)) * fx.hearts
+            if f < 0.02 { continue }
+            let side = if y == 1 { -1.0 } else { 1.0 }
+            let sz = mix(2.6, 4.8, smoothstep(0.0, 0.5, n))
+            let sx = head_p.x + side * (22.0 + 9.0 * n + 2.5 * std.f64.sin(n * 9.0 + y.to_f64()))
+            let sy = head_p.y - 14.0 - n * 32.0
+            Win32.d2d_set_alpha(canvas, base_a * f)
+            Win32.d2d_save(canvas)
+            Win32.d2d_translate(canvas, sx, sy)
+            Win32.d2d_rotate(canvas, 0.16 * std.f64.sin(n * 8.0 + y.to_f64()))
+            Win32.d2d_scale(canvas, sz, sz)
+            Win32.d2d_path_begin(canvas)
+            Win32.d2d_move_to(canvas, 0.0, 1.0)
+            Win32.d2d_bezier_to(canvas, -1.5, -0.05, -1.15, -1.15, -0.5, -1.05)
+            Win32.d2d_bezier_to(canvas, -0.2, -1.0, 0.0, -0.75, 0.0, -0.5)
+            Win32.d2d_bezier_to(canvas, 0.0, -0.75, 0.2, -1.0, 0.5, -1.05)
+            Win32.d2d_bezier_to(canvas, 1.15, -1.15, 1.5, -0.05, 0.0, 1.0)
+            Win32.d2d_close_path(canvas)
+            Win32.d2d_stroke(canvas, COL_STICKER, 1.0, 2.6 / sz)
+            Win32.d2d_fill(canvas, COL_AMBER, 1.0, 0)
+            Win32.d2d_restore(canvas)
+        }
+    }
+
+    // Meow speech bubble (front).
+    if is_front && fx.meow > 0.01 {
+        draw_meow_bubble(canvas, sk, fx, base_a)
+    }
+
+    // Purr vibration arcs (back).
+    if !is_front && fx.purr > 0.01 {
+        let mid_p = project3(v3_lerp(sk.chest, sk.head, 0.15))
+        let lo_x = std.f64.min(std.f64.min(sk.pelvis.x - 17.0, sk.chest.x - 18.0), head_p.x - 24.0)
+        let hi_x = std.f64.max(std.f64.max(sk.pelvis.x + 17.0, sk.chest.x + 18.0), head_p.x + 24.0)
+        for si in 0i32..2 {
+            let side: f64 = if si == 0 { -1.0 } else { 1.0 }
+            for k in 0i32..3 {
+                let c = frac(m * 2.0 + k.to_f64() / 3.0)
+                let rad = 29.0 + c * 11.0
+                let u = smoothstep(0.0, 0.25, c) * (1.0 - smoothstep(0.55, 1.0, c)) * fx.purr
+                if u < 0.02 { continue }
+                Win32.d2d_set_alpha(canvas, base_a * u)
+                let cx = if side > 0.0 { hi_x - 24.0 } else { lo_x + 24.0 }
+                let a0 = if side > 0.0 { -0.3 } else { std.f64.PI - 0.3 }
+                let a1 = if side > 0.0 { 0.3 } else { std.f64.PI + 0.3 }
+                Win32.d2d_path_begin(canvas)
+                Win32.d2d_arc(canvas, cx, mid_p.y, rad, a0, a1)
+                Win32.d2d_stroke(canvas, COL_GREY, 1.0, 1.5)
+            }
+        }
+    }
+
+    // Paw impact burst lines.
+    let fwd = xf_dir(sk.xf, v3(0.0, 0.0, 1.0))
+    let show_imp = if fwd.z > 0.1 { is_front } else { !is_front }
+    let both = fx.impact_l > 0.01 && fx.impact_r > 0.01
+    if show_imp && (fx.impact_l > 0.01 || fx.impact_r > 0.01) {
+        let ang_base = std.f64.atan2(fwd.x, fwd.z)
+        if both {
+            draw_impact_burst(canvas, std.f64.max(fx.impact_l, fx.impact_r), v3_lerp(sk.leg_fl.foot, sk.leg_fr.foot, 0.5), true, ang_base, p.root.y, base_a)
+        } else {
+            draw_impact_burst(canvas, fx.impact_l, sk.leg_fl.foot, false, ang_base, p.root.y, base_a)
+            draw_impact_burst(canvas, fx.impact_r, sk.leg_fr.foot, false, ang_base, p.root.y, base_a)
+        }
+    }
+
+    Win32.d2d_restore(canvas)
+}
+
+/// Pixel window that holds every cat pose, FX and speech bubble, plus the paw-root anchor inside it.
+@derive(Copy)
+pub struct CatWindow {
+    pub w: i32
+    pub h: i32
+    pub anchor_x: i32
+    pub anchor_y: i32
+}
+
+/// Same per-cat dirty box as the reference page: 118 left/right, 168 up and 74 down, in rig units.
+pub fn cat_window(scale: f64) -> CatWindow {
+    let side = std.f64.ceil(118.0 * scale).to_i32()
+    let up = std.f64.ceil(168.0 * scale).to_i32()
+    let down = std.f64.ceil(74.0 * scale).to_i32()
+    CatWindow { w: side * 2, h: up + down, anchor_x: side, anchor_y: up }
+}
+
+/// Render a full procedural 3D cat frame onto the Direct2D offscreen canvas at `(draw_x, draw_y)`.
+pub fn RigRenderer.draw(
+    mut rg: RigRenderer,
+    canvas: u64,
+    p: Pose,
+    coat: Coat,
+    draw_x: f64,
+    draw_y: f64,
+    scale: f64
+) needs { Win32 } {
+    let hi = scale > 3.0
+    let step: u64 = if hi { 1 } else { 2 }
+    let sk = solve_skeleton(p)
+    build_ellipsoids(mut rg, mut sk, p, false)
+
+    Win32.d2d_save(canvas)
+    Win32.d2d_translate(canvas, draw_x, draw_y)
+    Win32.d2d_scale(canvas, scale, scale)
+
+    draw_shadow(mut rg, canvas, p, hi)
+    draw_fx(canvas, sk, p, false)
+
+    if hi {
+        build_ellipsoids(mut rg, mut sk, p, true)
+    }
+    project_supports(mut rg, step)
+    build_sdf_fields(mut rg, scale, step, sk, p)
+
+    // White sticker halo.
+    trace_silhouette(mut rg, OUTLINE_ISO, 6)
+    path_smooth_contours(canvas, rg.contours)
+    Win32.d2d_fill(canvas, COL_STICKER, 1.0, 0)
+
+    // Fur silhouette.
+    trace_silhouette(mut rg, 0.0, 1)
+    path_smooth_contours(canvas, rg.contours)
+    let fur_col = if coat.is_orange() { COL_ORANGE_FUR } else { COL_INK }
+    Win32.d2d_fill(canvas, fur_col, 1.0, 0)
+
+    // Clipped orange tabby stripes.
+    if coat.is_orange() {
+        Win32.d2d_save(canvas)
+        Win32.d2d_clip(canvas, 0)
+        let band = std.mem.replace(mut rg.band, BandScratch { run: [], arc_l: [], side_a: [], side_b: [] })
+        draw_orange_stripes(rg, mut band, canvas, sk, p, hi)
+        rg.band = move band
+        Win32.d2d_restore(canvas)
+    }
+
+    // Eyes & Meow mouth.
+    draw_face(rg, canvas, sk, p, coat, scale, hi)
+
+    // Depth-occluded rim shading.
+    draw_rim(mut rg, canvas, scale, sk, coat)
+
+    // Front FX (stars, Zzz, hearts, meow bubble, paw impacts).
+    draw_fx(canvas, sk, p, true)
+
+    Win32.d2d_restore(canvas)
+}

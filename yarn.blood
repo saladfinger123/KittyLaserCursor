@@ -1,0 +1,379 @@
+namespace catcursor
+
+pub const ELEVATION: f64 = 22.0 * DEG
+pub const SIN_ELEV: f64 = 0.374_606_593_415_912
+pub const COS_ELEV: f64 = 0.927_183_854_566_787_4
+
+@derive(Copy)
+pub struct Vec2 {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+}
+
+@derive(Copy)
+pub struct Vec3 {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+}
+
+pub struct YarnArc {
+    pub pts: Vec<Vec3>
+}
+
+pub struct YarnBall {
+    pub active: bool = false
+    pub held: bool = false
+    pub tucked: bool = false
+    pub released_at: f64 = -10.0
+    pub grip_time: f64 = 0.0
+    pub x: f64 = 0.0
+    pub z: f64 = 0.0
+    pub y: f64 = 0.0
+    pub vx: f64 = 0.0
+    pub vz: f64 = 0.0
+    pub vy: f64 = 0.0
+    pub r: f64 = 17.0
+    pub x0: f64 = 0.0
+    pub x1: f64 = 1920.0
+    pub z0: f64 = 0.0
+    pub z1: f64 = 2800.0
+    pub mat: Vec<f64>
+    pub tail: Vec<Vec2>
+    pub arcs: Vec<YarnArc>
+}
+
+priv fn build_yarn_arcs() -> Vec<YarnArc> {
+    let arcs: Vec<YarnArc> = []
+    for axis in 0i32..3 {
+        for s_idx in 0i32..2 {
+            let sign: f64 = if s_idx == 0 { 1.0 } else { -1.0 }
+            for u_idx in 0i32..5 {
+                let u_i = u_idx - 2
+                let m = (axis + 1) % 3
+                let other = 3 - axis - m
+                let d = u_i.to_f64() * 0.27
+                let rad = std.f64.sqrt(1.0 - d * d)
+                let pts: Vec<Vec3> = []
+                for f_idx in 0i32..19 {
+                    let f = f_idx - 9
+                    let v = f.to_f64() / 9.0 * 0.86
+                    let c0: f64 = 0.0
+                    let c1: f64 = 0.0
+                    let c2: f64 = 0.0
+                    let val_m = d
+                    let val_e = sign * rad * std.f64.cos(v)
+                    let val_o = rad * std.f64.sin(v)
+                    if m == 0 { c0 = val_m } else if m == 1 { c1 = val_m } else { c2 = val_m }
+                    if axis == 0 { c0 = val_e } else if axis == 1 { c1 = val_e } else { c2 = val_e }
+                    if other == 0 { c0 = val_o } else if other == 1 { c1 = val_o } else { c2 = val_o }
+                    if std.f64.abs(val_e) >= std.f64.max(std.f64.abs(val_m), std.f64.abs(val_o)) - 0.03 {
+                        pts.push(Vec3 { x: c0, y: c1, z: c2 })
+                    }
+                }
+                if pts.len() > 1 {
+                    arcs.push(YarnArc { pts })
+                }
+            }
+        }
+    }
+    arcs
+}
+
+pub fn YarnBall.new() -> YarnBall {
+    YarnBall {
+        mat: [0.8, 0.36, 0.48, -0.6, 0.48, 0.64, 0.0, -0.8, 0.6]
+        tail: []
+        arcs: build_yarn_arcs()
+    }
+}
+
+pub fn YarnBall.set_bounds(mut yb: YarnBall, left: f64, width: f64, top: f64, bottom: f64, scale: f64) {
+    yb.r = 17.0 * scale
+    let pad = yb.r + 8.0
+    yb.x0 = left + pad
+    yb.x1 = std.f64.max(yb.x0, left + width - pad - yb.r * 0.4)
+    yb.z0 = (top + pad * 1.2) / SIN_ELEV
+    yb.z1 = std.f64.max(yb.z0, (bottom - yb.r * 0.6) / SIN_ELEV)
+}
+
+pub fn YarnBall.begin_drag(mut yb: YarnBall, x: f64, y: f64, scale: f64, left: f64, width: f64, top: f64, bottom: f64) {
+    yb.set_bounds(left, width, top, bottom, scale)
+    yb.active = true
+    yb.held = true
+    yb.tucked = false
+    yb.grip_time = 0.0
+    yb.x = x
+    yb.z = (y + yb.r * COS_ELEV) / SIN_ELEV
+    yb.y = 0.0
+    yb.vx = 0.0
+    yb.vz = 0.0
+    yb.vy = 0.0
+    yb.tail.clear()
+    for i in 0u64..15 {
+        let fi = i.to_f64()
+        yb.tail.push(Vec2 {
+            x: yb.x + fi * yb.r * 0.2
+            y: yb.z + std.f64.sin(fi * 0.62) * yb.r * 0.42
+        })
+    }
+}
+
+pub fn YarnBall.release(mut yb: YarnBall, now_s: f64) {
+    if !yb.held { return }
+    yb.held = false
+    yb.released_at = now_s
+    let speed = std.f64.hypot(yb.vx, yb.vz)
+    let factor = if speed < 60.0 { 0.0 } else { std.f64.min(1.0, 1100.0 / speed) }
+    yb.vx *= factor
+    yb.vz *= factor
+}
+
+priv fn rotate_yarn_matrix(mut yb: YarnBall, dx: f64, dz: f64) {
+    let dist = std.f64.hypot(dx, dz)
+    if dist < 1e-4 { return }
+    let ang = dist / std.f64.max(1.0, yb.r)
+    let ax = dz / dist
+    let az = -dx / dist
+    let co = std.f64.cos(ang)
+    let si = std.f64.sin(ang)
+    let v = 1.0 - co
+    let r0 = v * ax * ax + co
+    let r1 = -si * az
+    let r2 = v * ax * az
+    let r3 = si * az
+    let r4 = co
+    let r5 = -si * ax
+    let r6 = v * ax * az
+    let r7 = si * ax
+    let r8 = v * az * az + co
+    let m0 = yb.mat[0]
+    let m1 = yb.mat[1]
+    let m2 = yb.mat[2]
+    let m3 = yb.mat[3]
+    let m4 = yb.mat[4]
+    let m5 = yb.mat[5]
+    let m6 = yb.mat[6]
+    let m7 = yb.mat[7]
+    let m8 = yb.mat[8]
+    yb.mat[0] = r0 * m0 + r1 * m3 + r2 * m6
+    yb.mat[1] = r0 * m1 + r1 * m4 + r2 * m7
+    yb.mat[2] = r0 * m2 + r1 * m5 + r2 * m8
+    yb.mat[3] = r3 * m0 + r4 * m3 + r5 * m6
+    yb.mat[4] = r3 * m1 + r4 * m4 + r5 * m7
+    yb.mat[5] = r3 * m2 + r4 * m5 + r5 * m8
+    yb.mat[6] = r6 * m0 + r7 * m3 + r8 * m6
+    yb.mat[7] = r6 * m1 + r7 * m4 + r8 * m7
+    yb.mat[8] = r6 * m2 + r7 * m5 + r8 * m8
+}
+
+pub fn YarnBall.carry(mut yb: YarnBall, tx: f64, tz: f64, dt: f64) {
+    let dx = tx - yb.x
+    let dz = tz - yb.z
+    let u = 1.0 - std.f64.exp(-dt / 0.06)
+    let inv = 1.0 / std.f64.max(dt, 0.004)
+    yb.x = tx
+    yb.z = tz
+    yb.y = 0.0
+    yb.vy = 0.0
+    rotate_yarn_matrix(mut yb, dx, dz)
+    yb.vx += (dx * inv - yb.vx) * u
+    yb.vz += (dz * inv - yb.vz) * u
+}
+
+pub fn YarnBall.step(mut yb: YarnBall, dt: f64) {
+    let speed = if yb.held { 0.0 } else { std.f64.hypot(yb.vx, yb.vz) }
+    let pull = 1.0 - std.f64.exp(-dt / 0.09)
+    if !yb.held {
+        let corr_x = if yb.x < yb.x0 { yb.x0 - yb.x } else if yb.x > yb.x1 { yb.x1 - yb.x } else { 0.0 }
+        if corr_x != 0.0 {
+            yb.x += if std.f64.abs(corr_x) < 0.5 { corr_x } else { corr_x * pull }
+            yb.vx = 0.0
+        }
+        let corr_z = if yb.z < yb.z0 { yb.z0 - yb.z } else if yb.z > yb.z1 { yb.z1 - yb.z } else { 0.0 }
+        if corr_z != 0.0 {
+            yb.z += if std.f64.abs(corr_z) < 0.5 { corr_z } else { corr_z * pull }
+            yb.vz = 0.0
+        }
+    }
+    if speed > 0.0 {
+        let next_s = std.f64.max(0.0, speed * std.f64.exp(-1.05 * dt) - 46.0 * dt)
+        let ratio = next_s / speed
+        yb.vx *= ratio
+        yb.vz *= ratio
+        let dx = yb.vx * dt
+        let dz = yb.vz * dt
+        yb.x += dx
+        yb.z += dz
+        rotate_yarn_matrix(mut yb, dx, dz)
+        if yb.x < yb.x0 && yb.vx < 0.0 {
+            yb.x = yb.x0
+            yb.vx = std.f64.abs(yb.vx) * 0.72
+        }
+        if yb.x > yb.x1 && yb.vx > 0.0 {
+            yb.x = yb.x1
+            yb.vx = -std.f64.abs(yb.vx) * 0.72
+        }
+        if yb.z < yb.z0 && yb.vz < 0.0 {
+            yb.z = yb.z0
+            yb.vz = std.f64.abs(yb.vz) * 0.72
+        }
+        if yb.z > yb.z1 && yb.vz > 0.0 {
+            yb.z = yb.z1
+            yb.vz = -std.f64.abs(yb.vz) * 0.72
+        }
+    }
+    if yb.y > 0.0 || yb.vy > 0.0 {
+        yb.vy -= 1500.0 * dt
+        yb.y += yb.vy * dt
+        if yb.y <= 0.0 {
+            yb.y = 0.0
+            yb.vy = if yb.vy < -90.0 { -yb.vy * 0.42 } else { 0.0 }
+        }
+    }
+    let px = yb.x
+    let pz = yb.z
+    let seg = yb.r * 0.55
+    for i in 0..yb.tail.len() {
+        let node = yb.tail[i]
+        let dx = node.x - px
+        let dz = node.y - pz
+        let d = std.f64.hypot(dx, dz)
+        let dist = if d > 0.0 { d } else { 1.0 }
+        if dist > seg {
+            let nx = dx / dist
+            let nz = dz / dist
+            let wiggle = std.f64.min(dist - seg, seg) * 0.5 * std.f64.sin(i.to_f64() * 0.75)
+            yb.tail[i] = Vec2 {
+                x: px + nx * seg - nz * wiggle
+                y: pz + nz * seg + nx * wiggle
+            }
+        }
+        px = yb.tail[i].x
+        pz = yb.tail[i].y
+        seg = yb.r * 0.24
+    }
+}
+
+pub fn YarnBall.center(yb: YarnBall) -> Vec2 {
+    Vec2 {
+        x: yb.x
+        y: yb.z * SIN_ELEV - (yb.y + yb.r) * COS_ELEV
+    }
+}
+
+/// Track whether the ball sits under the paws: from the first grip until it has rolled clear of the cat.
+pub fn YarnBall.update_tuck(mut yb: YarnBall, has_grip: bool, cat_x: f64, cat_y: f64, scale: f64) {
+    let near = std.f64.hypot(yb.x - cat_x, yb.z - cat_y / SIN_ELEV) < 30.0 * scale + yb.r
+    yb.tucked = (yb.held && has_grip) || (yb.tucked && (has_grip || near))
+}
+
+/// A free ball nearer the viewer than the cat's feet draws over the cat; a tucked one stays under the paws.
+pub fn YarnBall.is_in_front(yb: YarnBall, cat_y: f64) -> bool {
+    !yb.tucked && yb.z * SIN_ELEV > cat_y
+}
+
+/// Pixel window around the ball's floor point holding the ball, its shadow and the fully stretched tail.
+@derive(Copy)
+pub struct YarnWindow {
+    pub w: i32
+    pub h: i32
+    pub anchor_x: i32
+    pub anchor_y: i32
+}
+
+pub fn YarnBall.window(yb: YarnBall) -> YarnWindow {
+    let side = std.f64.ceil(yb.r * 4.4).to_i32() + 4
+    let up = std.f64.ceil(yb.r * 2.0).to_i32() + 6
+    let down = std.f64.ceil(yb.r * 1.7).to_i32() + 4
+    YarnWindow { w: side * 2, h: up + down, anchor_x: side, anchor_y: up }
+}
+
+priv fn trace_smooth_polyline(canvas: u64, pts: [Vec2]) needs { Win32 } {
+    if pts.len() < 2 { return }
+    Win32.d2d_path_begin(canvas)
+    Win32.d2d_move_to(canvas, pts[0].x, pts[0].y)
+    if pts.len() > 2 {
+        for i in 1..(pts.len() - 1) {
+            let mx = (pts[i].x + pts[i + 1].x) * 0.5
+            let my = (pts[i].y + pts[i + 1].y) * 0.5
+            Win32.d2d_quad_to(canvas, pts[i].x, pts[i].y, mx, my)
+        }
+    }
+    let last = pts[pts.len() - 1]
+    Win32.d2d_line_to(canvas, last.x, last.y)
+}
+
+/// Draw the 3D yarn ball, floor shadow, trailing string, and rotated yarn strands.
+pub fn YarnBall.draw(yb: YarnBall, canvas: u64, origin_x: f64, origin_y: f64) needs { Win32 } {
+    let r = yb.r
+    let ctr = yb.center()
+
+    Win32.d2d_save(canvas)
+    Win32.d2d_translate(canvas, -origin_x, -origin_y)
+
+    // Soft layered floor shadow.
+    let sx = yb.x + r * 0.5 + yb.y * 0.34
+    let sy = yb.z * SIN_ELEV + r * 0.1 + yb.y * 0.08
+    for i in 0i32..6 {
+        let sr = r * (1.22 - i.to_f64() * 0.12)
+        Win32.d2d_path_begin(canvas)
+        Win32.d2d_ellipse(canvas, sx, sy, sr, sr * SIN_ELEV)
+        Win32.d2d_fill(canvas, 0x000000, 0.03, 0)
+    }
+
+    // Build screen-space tail polyline.
+    let buf: [Vec2; 16] = [Vec2 {}; 16]
+    buf[0] = Vec2 { x: yb.x, y: yb.z * SIN_ELEV - 2.0 }
+    let n = if yb.tail.len() < 15 { yb.tail.len() } else { 15 }
+    for i in 0..n {
+        buf[i + 1] = Vec2 { x: yb.tail[i].x, y: yb.tail[i].y * SIN_ELEV - 1.5 }
+    }
+    let tail_pts = buf[0..(n + 1)]
+
+    // White sticker outline around tail & ball.
+    trace_smooth_polyline(canvas, tail_pts)
+    Win32.d2d_stroke(canvas, 0xF6F6F3, 1.0, r * 0.135 + 5.0)
+    Win32.d2d_path_begin(canvas)
+    Win32.d2d_arc(canvas, ctr.x, ctr.y, r + 3.4, 0.0, std.f64.TAU)
+    Win32.d2d_close_path(canvas)
+    Win32.d2d_fill(canvas, 0xF6F6F3, 1.0, 0)
+
+    // Golden yarn tail.
+    trace_smooth_polyline(canvas, tail_pts)
+    Win32.d2d_stroke(canvas, 0xE9B53A, 1.0, r * 0.135)
+
+    // Golden yarn sphere + clip to sphere for 3D wound thread lines.
+    Win32.d2d_path_begin(canvas)
+    Win32.d2d_arc(canvas, ctr.x, ctr.y, r, 0.0, std.f64.TAU)
+    Win32.d2d_close_path(canvas)
+    Win32.d2d_fill(canvas, 0xE9B53A, 1.0, 0)
+    Win32.d2d_clip(canvas, 0)
+
+    let m = yb.mat.view_of()
+    Win32.d2d_path_begin(canvas)
+    for a_idx in 0..yb.arcs.len() {
+        let pts = yb.arcs[a_idx].pts.view_of()
+        let drawing = false
+        for p_idx in 0..pts.len() {
+            let p = pts[p_idx]
+            let rx = m[0] * p.x + m[1] * p.y + m[2] * p.z
+            let ry = m[3] * p.x + m[4] * p.y + m[5] * p.z
+            let rz = m[6] * p.x + m[7] * p.y + m[8] * p.z
+            if rz * COS_ELEV + ry * SIN_ELEV < 0.0 {
+                drawing = false
+            } else {
+                let px = ctr.x + rx * r
+                let py = ctr.y + (rz * SIN_ELEV - ry * COS_ELEV) * r
+                if drawing {
+                    Win32.d2d_line_to(canvas, px, py)
+                } else {
+                    Win32.d2d_move_to(canvas, px, py)
+                    drawing = true
+                }
+            }
+        }
+    }
+    Win32.d2d_stroke(canvas, 0xB98717, 1.0, std.f64.max(1.3, r * 0.085))
+    Win32.d2d_restore(canvas)
+}

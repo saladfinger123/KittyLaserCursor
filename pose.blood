@@ -1,0 +1,404 @@
+namespace catcursor
+
+pub const DEG: f64 = std.f64.PI / 180.0
+pub const CHANNEL_COUNT: u64 = 66
+
+pub const CH_ROOT_YAW: u64 = 3
+pub const CH_ROOT_PITCH: u64 = 4
+pub const CH_ROOT_ROLL: u64 = 5
+pub const CH_HEAD_YAW: u64 = 19
+pub const CH_TAIL_START: u64 = 42
+pub const CH_TAIL_PHASE: u64 = 47
+pub const CH_TAIL_END: u64 = 48
+
+pub fn wrap_angle(a: f64) -> f64 {
+    std.f64.atan2(std.f64.sin(a), std.f64.cos(a))
+}
+
+pub fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub fn mix(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+pub fn smoothstep(e0: f64, e1: f64, x: f64) -> f64 {
+    let t = clamp_f64((x - e0) / (e1 - e0), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+pub fn frac(x: f64) -> f64 {
+    x - std.f64.floor(x)
+}
+
+pub fn sin_turn(t: f64) -> f64 {
+    std.f64.sin(t * std.f64.TAU)
+}
+
+pub fn cos_turn(t: f64) -> f64 {
+    std.f64.cos(t * std.f64.TAU)
+}
+
+pub fn bump(t: f64, center: f64, width: f64) -> f64 {
+    let s = std.f64.abs(t - center) / width
+    if s >= 1.0 { 0.0 } else { (1.0 + std.f64.cos(s * std.f64.PI)) * 0.5 }
+}
+
+pub fn window_pulse(t: f64, t0: f64, t1: f64, fade: f64) -> f64 {
+    smoothstep(t0, t0 + fade, t) * (1.0 - smoothstep(t1 - fade, t1, t))
+}
+
+@derive(Copy)
+pub struct RootPose {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub z: f64 = 0.0
+    pub yaw: f64 = 0.0
+    pub pitch: f64 = 0.0
+    pub roll: f64 = 0.0
+    pub pivot_y: f64 = 0.0
+    pub squash: f64 = 1.0
+}
+
+@derive(Copy)
+pub struct BodyPose {
+    pub x: f64 = 0.0
+    pub y: f64 = 25.0
+    pub z: f64 = -15.0
+    pub roll: f64 = 0.0
+}
+
+@derive(Copy)
+pub struct HeadPose {
+    pub x: f64 = 0.0
+    pub y: f64 = 50.0
+    pub z: f64 = 22.0
+    pub yaw: f64 = 0.0
+    pub pitch: f64 = 0.0
+    pub roll: f64 = 0.0
+}
+
+@derive(Copy)
+pub struct EarPose {
+    pub pitch: f64 = 0.0
+    pub splay: f64 = 0.0
+}
+
+@derive(Copy)
+pub struct LegPose {
+    pub x: f64 = 10.0
+    pub y: f64 = 0.0
+    pub z: f64 = 17.0
+    pub curl: f64 = 0.0
+}
+
+const TAIL_REST_LIFT: f64 = 0.610_865_238_198_015_3
+const TAIL_REST_CURL_UP: f64 = 0.698_131_700_797_731_8
+
+@derive(Copy)
+pub struct TailPose {
+    pub lift: f64 = TAIL_REST_LIFT
+    pub side: f64 = 0.0
+    pub curl_up: f64 = TAIL_REST_CURL_UP
+    pub curl_side: f64 = 0.0
+    pub wave: f64 = 0.0
+    pub phase: f64 = 0.0
+    pub ground: f64 = 1.0
+}
+
+@derive(Copy)
+pub struct EyePose {
+    pub open: f64 = 1.0
+    pub look_x: f64 = 0.0
+    pub look_y: f64 = 0.0
+    pub happy: f64 = 0.0
+    pub dizzy: f64 = 0.0
+    pub phase: f64 = 0.0
+}
+
+@derive(Copy)
+pub struct ShadowPose {
+    pub alpha: f64 = 1.0
+    pub scale: f64 = 1.0
+}
+
+@derive(Copy)
+pub struct SpinnerPose {
+    pub alpha: f64 = 0.0
+    pub phase: f64 = 0.0
+}
+
+pub struct FxPose {
+    pub zzz: f64 = 0.0
+    pub hearts: f64 = 0.0
+    pub stars: f64 = 0.0
+    pub impact_l: f64 = 0.0
+    pub impact_r: f64 = 0.0
+    pub purr: f64 = 0.0
+    pub meow: f64 = 0.0
+    pub loud: f64 = 1.0
+    pub boil: f64 = 0.0
+    pub phase: f64 = 0.0
+}
+
+pub struct Pose {
+    pub root: RootPose = RootPose {}
+    pub pelvis: BodyPose = BodyPose { x: 0.0, y: 25.0, z: -15.0, roll: 0.0 }
+    pub chest: BodyPose = BodyPose { x: 0.0, y: 27.0, z: 13.0, roll: 0.0 }
+    pub head: HeadPose = HeadPose {}
+    pub ear_l: EarPose = EarPose {}
+    pub ear_r: EarPose = EarPose {}
+    pub leg_fl: LegPose = LegPose { x: 10.0, y: 0.0, z: 17.0, curl: 0.0 }
+    pub leg_fr: LegPose = LegPose { x: -10.0, y: 0.0, z: 17.0, curl: 0.0 }
+    pub leg_bl: LegPose = LegPose { x: 10.0, y: 0.0, z: -17.0, curl: 0.0 }
+    pub leg_br: LegPose = LegPose { x: -10.0, y: 0.0, z: -17.0, curl: 0.0 }
+    pub tail: TailPose = TailPose {}
+    pub eyes: EyePose = EyePose {}
+    pub mouth_open: f64 = 0.0
+    pub spinner: SpinnerPose = SpinnerPose {}
+    pub shadow: ShadowPose = ShadowPose {}
+    pub fx: FxPose = FxPose {}
+}
+
+pub fn Pose.rest() -> Pose {
+    Pose {}
+}
+
+pub fn Pose.stand() -> Pose {
+    let p = Pose.rest()
+    p.pelvis.y = 28.0
+    p.pelvis.z = -16.5
+    p.chest.y = 29.5
+    p.chest.z = 14.0
+    p.head.y = 53.0
+    p.head.z = 23.0
+    p
+}
+
+pub fn Pose.stand_idle_base() -> Pose {
+    let p = Pose.stand()
+    p.tail.lift = 50.0 * DEG
+    p.tail.curl_up = 55.0 * DEG
+    p.tail.side = 0.0
+    p.tail.curl_side = 0.0
+    p
+}
+
+pub fn is_angle_channel(idx: u64) -> bool {
+    idx == CH_ROOT_YAW || idx == CH_ROOT_PITCH || idx == CH_ROOT_ROLL || idx == CH_HEAD_YAW || idx == CH_TAIL_PHASE
+}
+
+pub fn is_tail_channel(idx: u64) -> bool {
+    idx >= CH_TAIL_START && idx <= CH_TAIL_END
+}
+
+/// Group tag for per-part keyframe follow-through lag (0=none, 1=head, 2=earL, 3=earR, 4=tail).
+pub fn channel_lag_group(idx: u64) -> i32 {
+    if idx >= 16 && idx <= 21 {
+        1
+    } else if idx >= 22 && idx <= 23 {
+        2
+    } else if idx >= 24 && idx <= 25 {
+        3
+    } else if idx >= CH_TAIL_START && idx <= CH_TAIL_END {
+        4
+    } else {
+        0
+    }
+}
+
+pub fn Pose.pack(p: Pose, mut out: [f64]) {
+    out[0] = p.root.x
+    out[1] = p.root.y
+    out[2] = p.root.z
+    out[3] = p.root.yaw
+    out[4] = p.root.pitch
+    out[5] = p.root.roll
+    out[6] = p.root.pivot_y
+    out[7] = p.root.squash
+    out[8] = p.pelvis.x
+    out[9] = p.pelvis.y
+    out[10] = p.pelvis.z
+    out[11] = p.pelvis.roll
+    out[12] = p.chest.x
+    out[13] = p.chest.y
+    out[14] = p.chest.z
+    out[15] = p.chest.roll
+    out[16] = p.head.x
+    out[17] = p.head.y
+    out[18] = p.head.z
+    out[19] = p.head.yaw
+    out[20] = p.head.pitch
+    out[21] = p.head.roll
+    out[22] = p.ear_l.pitch
+    out[23] = p.ear_l.splay
+    out[24] = p.ear_r.pitch
+    out[25] = p.ear_r.splay
+    out[26] = p.leg_fl.x
+    out[27] = p.leg_fl.y
+    out[28] = p.leg_fl.z
+    out[29] = p.leg_fl.curl
+    out[30] = p.leg_fr.x
+    out[31] = p.leg_fr.y
+    out[32] = p.leg_fr.z
+    out[33] = p.leg_fr.curl
+    out[34] = p.leg_bl.x
+    out[35] = p.leg_bl.y
+    out[36] = p.leg_bl.z
+    out[37] = p.leg_bl.curl
+    out[38] = p.leg_br.x
+    out[39] = p.leg_br.y
+    out[40] = p.leg_br.z
+    out[41] = p.leg_br.curl
+    out[42] = p.tail.lift
+    out[43] = p.tail.side
+    out[44] = p.tail.curl_up
+    out[45] = p.tail.curl_side
+    out[46] = p.tail.wave
+    out[47] = p.tail.phase
+    out[48] = p.tail.ground
+    out[49] = p.eyes.open
+    out[50] = p.eyes.look_x
+    out[51] = p.eyes.look_y
+    out[52] = p.eyes.happy
+    out[53] = p.eyes.dizzy
+    out[54] = p.mouth_open
+    out[55] = p.shadow.alpha
+    out[56] = p.shadow.scale
+    out[57] = p.fx.zzz
+    out[58] = p.fx.hearts
+    out[59] = p.fx.stars
+    out[60] = p.fx.impact_l
+    out[61] = p.fx.impact_r
+    out[62] = p.fx.purr
+    out[63] = p.fx.meow
+    out[64] = p.fx.loud
+    out[65] = p.fx.boil
+}
+
+pub fn Pose.unpack(mut p: Pose, src: [f64]) {
+    p.root.x = src[0]
+    p.root.y = src[1]
+    p.root.z = src[2]
+    p.root.yaw = src[3]
+    p.root.pitch = src[4]
+    p.root.roll = src[5]
+    p.root.pivot_y = src[6]
+    p.root.squash = src[7]
+    p.pelvis.x = src[8]
+    p.pelvis.y = src[9]
+    p.pelvis.z = src[10]
+    p.pelvis.roll = src[11]
+    p.chest.x = src[12]
+    p.chest.y = src[13]
+    p.chest.z = src[14]
+    p.chest.roll = src[15]
+    p.head.x = src[16]
+    p.head.y = src[17]
+    p.head.z = src[18]
+    p.head.yaw = src[19]
+    p.head.pitch = src[20]
+    p.head.roll = src[21]
+    p.ear_l.pitch = src[22]
+    p.ear_l.splay = src[23]
+    p.ear_r.pitch = src[24]
+    p.ear_r.splay = src[25]
+    p.leg_fl.x = src[26]
+    p.leg_fl.y = src[27]
+    p.leg_fl.z = src[28]
+    p.leg_fl.curl = src[29]
+    p.leg_fr.x = src[30]
+    p.leg_fr.y = src[31]
+    p.leg_fr.z = src[32]
+    p.leg_fr.curl = src[33]
+    p.leg_bl.x = src[34]
+    p.leg_bl.y = src[35]
+    p.leg_bl.z = src[36]
+    p.leg_bl.curl = src[37]
+    p.leg_br.x = src[38]
+    p.leg_br.y = src[39]
+    p.leg_br.z = src[40]
+    p.leg_br.curl = src[41]
+    p.tail.lift = src[42]
+    p.tail.side = src[43]
+    p.tail.curl_up = src[44]
+    p.tail.curl_side = src[45]
+    p.tail.wave = src[46]
+    p.tail.phase = src[47]
+    p.tail.ground = src[48]
+    p.eyes.open = src[49]
+    p.eyes.look_x = src[50]
+    p.eyes.look_y = src[51]
+    p.eyes.happy = src[52]
+    p.eyes.dizzy = src[53]
+    p.mouth_open = src[54]
+    p.shadow.alpha = src[55]
+    p.shadow.scale = src[56]
+    p.fx.zzz = src[57]
+    p.fx.hearts = src[58]
+    p.fx.stars = src[59]
+    p.fx.impact_l = src[60]
+    p.fx.impact_r = src[61]
+    p.fx.purr = src[62]
+    p.fx.meow = src[63]
+    p.fx.loud = src[64]
+    p.fx.boil = src[65]
+}
+
+pub fn Pose.lerp(a: Pose, b: Pose, t: f64) -> Pose {
+    let va: [f64; 66] = [0.0; 66]
+    let vb: [f64; 66] = [0.0; 66]
+    let out_v: [f64; 66] = [0.0; 66]
+    a.pack(mut va)
+    b.pack(mut vb)
+    for i in 0..CHANNEL_COUNT {
+        if is_angle_channel(i) {
+            out_v[i] = va[i] + wrap_angle(vb[i] - va[i]) * t
+        } else {
+            out_v[i] = va[i] + (vb[i] - va[i]) * t
+        }
+    }
+    let res = Pose.rest()
+    res.unpack(out_v)
+    res.eyes.phase = mix(a.eyes.phase, b.eyes.phase, t)
+    res.fx.phase = mix(a.fx.phase, b.fx.phase, t)
+    res.spinner.alpha = mix(a.spinner.alpha, b.spinner.alpha, t)
+    res.spinner.phase = mix(a.spinner.phase, b.spinner.phase, t)
+    res
+}
+
+pub fn Pose.mirror(a: Pose) -> Pose {
+    let p = a.clone()
+    let el = p.ear_l
+    p.ear_l = p.ear_r
+    p.ear_r = el
+    let fl = p.leg_fl
+    p.leg_fl = p.leg_fr
+    p.leg_fr = fl
+    let bl = p.leg_bl
+    p.leg_bl = p.leg_br
+    p.leg_br = bl
+
+    p.root.x = -p.root.x
+    p.root.yaw = -p.root.yaw
+    p.root.roll = -p.root.roll
+    p.pelvis.x = -p.pelvis.x
+    p.pelvis.roll = -p.pelvis.roll
+    p.chest.x = -p.chest.x
+    p.chest.roll = -p.chest.roll
+    p.head.x = -p.head.x
+    p.head.yaw = -p.head.yaw
+    p.head.roll = -p.head.roll
+    p.leg_fl.x = -p.leg_fl.x
+    p.leg_fr.x = -p.leg_fr.x
+    p.leg_bl.x = -p.leg_bl.x
+    p.leg_br.x = -p.leg_br.x
+    p.tail.side = -p.tail.side
+    p.tail.curl_side = -p.tail.curl_side
+    p.eyes.look_x = -p.eyes.look_x
+    let imp = p.fx.impact_l
+    p.fx.impact_l = p.fx.impact_r
+    p.fx.impact_r = imp
+    p
+}

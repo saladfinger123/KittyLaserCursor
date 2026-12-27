@@ -1,0 +1,25 @@
+Package {
+    name: "catcursor"
+    entry: "catcursor.main"
+    version: "2.0.0"
+    ffi: Ffi {
+        symbols: ["win_*", "d2d_*"]
+        windows: Link {
+            c_sources: ["platform/d2d_bridge.cpp"]
+            c_flags: ["-std=c++17", "-O2", "-DUNICODE", "-D_UNICODE"]
+            libs: [
+                "user32",
+                "gdi32",
+                "shell32",
+                "ole32",
+                "d2d1",
+                "shcore",
+                "kernel32",
+                "advapi32",
+                "winhttp",
+                "bcrypt",
+            ]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+    }
+}

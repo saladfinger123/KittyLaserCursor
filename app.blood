@@ -1,0 +1,565 @@
+namespace catcursor
+
+pub const FRAME_INTERVAL: f64 = 1.0 / 60.0
+
+/// Format a non-negative `f64` with exactly one decimal place (e.g. `59.8`).
+pub fn format_fixed1(v: f64) -> str {
+    let clamped = if v < 0.0 || v.is_nan() { 0.0 } else { v }
+    let tenths = std.f64.round(clamped * 10.0).to_i64()
+    let whole = tenths / 10
+    let frac = tenths % 10
+    "$whole.$frac"
+}
+
+/// Format a `f64` with three decimal places (e.g. `16.667`) for benchmark output.
+pub fn format_fixed3(v: f64) -> str {
+    let clamped = if v < 0.0 || v.is_nan() { 0.0 } else { v }
+    let millis = std.f64.round(clamped * 1000.0).to_i64()
+    let whole = millis / 1000
+    let frac = millis % 1000
+    if frac < 10 {
+        "$whole.00$frac"
+    } else if frac < 100 {
+        "$whole.0$frac"
+    } else {
+        "$whole.$frac"
+    }
+}
+
+priv fn now_seconds(start_ns: u64) -> f64 {
+    let elapsed = std.perf.now_ns() - start_ns
+    elapsed.to_f64() / 1_000_000_000.0
+}
+
+priv fn cat_render_scale(dpi: f64, size: CatSize) -> f64 {
+    dpi * size.pixels().to_f64() / 100.0
+}
+
+priv fn adaptive_period(u: CatUpdate, yarn_active: bool) -> f64 {
+    if yarn_active { return FRAME_INTERVAL }
+    if u.is_sleeping { return 1.0 / 12.0 }
+    if u.is_sitting { return 1.0 / 20.0 }
+    if u.is_lying { return 1.0 / 30.0 }
+    FRAME_INTERVAL
+}
+
+priv fn cleanup_resources(
+    win_ctx: u64,
+    laser_handle: u64,
+    timer_handle: u64,
+    cat_canvas: u64,
+    yarn_canvas: u64
+) needs { Win32 } {
+    if laser_handle != 0 {
+        let _ = Win32.laser_set(laser_handle, 0)
+        Win32.laser_destroy(laser_handle)
+    }
+    if cat_canvas != 0 { Win32.d2d_destroy(cat_canvas) }
+    if yarn_canvas != 0 { Win32.d2d_destroy(yarn_canvas) }
+    if timer_handle != 0 { Win32.close_handle(timer_handle) }
+    if win_ctx != 0 { Win32.windows_destroy(win_ctx) }
+}
+
+/// Run the full procedural Direct2D CatCursor application loop (or `--benchmark`).
+pub fn run_app(benchmark: bool) -> u8 needs { Win32, std.sys.Env, std.sys.Fs } {
+    let win_ctx = Win32.windows_init(if benchmark { 1 } else { 0 })
+    if win_ctx == 0 { return 1 }
+
+    let timer_handle = Win32.timer_create()
+    if timer_handle == 0 {
+        Win32.windows_destroy(win_ctx)
+        return 1
+    }
+
+    let cat_canvas = Win32.d2d_create()
+    let yarn_canvas = Win32.d2d_create()
+    if cat_canvas == 0 || yarn_canvas == 0 {
+        cleanup_resources(win_ctx, 0, timer_handle, cat_canvas, yarn_canvas)
+        return 1
+    }
+
+    let laser_handle: u64 = 0
+    if !benchmark {
+        laser_handle = Win32.laser_init()
+        if laser_handle == 0 {
+            cleanup_resources(win_ctx, 0, timer_handle, cat_canvas, yarn_canvas)
+            return 1
+        }
+    }
+
+    let prefs = load_preferences()
+    let coat = prefs.coat
+    let cat_size = prefs.size
+    let cat_hwnd = Win32.windows_cat_hwnd(win_ctx)
+    let yarn_hwnd = Win32.windows_yarn_hwnd(win_ctx)
+    let guard_handle: u64 = if benchmark { 0 } else { Win32.laser_guard_handle(laser_handle) }
+
+    let wp0 = WinPoint { x: 700, y: 500 }
+    let _ = Win32.get_cursor_pos(mut wp0)
+    let wm0 = WinMonitor {}
+    let _ = Win32.monitor_from_point(wp0.x, wp0.y, mut wm0)
+    let cur_mon_handle = wm0.handle
+    let cur_dpi = if wm0.dpi > 0.0 { wm0.dpi } else { 1.0 }
+    let cur_left = wm0.left.to_f64()
+    let cur_top = wm0.top.to_f64()
+    let cur_w = (wm0.right - wm0.left).to_f64()
+    let cur_h = (wm0.bottom - wm0.top).to_f64()
+
+    let ctrl = CatController.new(wp0.x.to_f64() - cur_left, wp0.y.to_f64() - cur_top, cat_render_scale(cur_dpi, cat_size))
+    ctrl.set_bounds(cur_left, cur_top, cur_w, cur_h)
+    let rig = RigRenderer.new()
+    let yarn = YarnBall.new()
+
+    let cat_visible = false
+    let yarn_visible = false
+    let paused = false
+    let held = false
+    let dragging = false
+    let dirty = true
+    let quit = false
+    let failed = false
+    let down_x: i32 = 0
+    let down_y: i32 = 0
+
+    let start_ns = std.perf.now_ns()
+    let last: f64 = -1.0
+    let deadline: f64 = 0.0
+    let armed: f64 = -1.0
+    let report: f64 = 0.0
+    let shortest: f64 = 1.0
+    let frames: i64 = 0
+    let total: i64 = 0
+    let work_ns: u64 = 0
+    let worst_ns: u64 = 0
+    let shown_tip = ""
+    let yarn_front = false
+    let bench_rolled = false
+    let bench_meowed = false
+    let auto_check_started = benchmark
+    let downloading_update = false
+    let pending_release: Option<ReleaseInfo> = .None
+    let current_arch = if Win32.arch_is_arm64() != 0 { "arm64" } else { "x64" }
+
+    while !quit {
+        let toggled = false
+        let _ = Win32.pump_messages(win_ctx, 64)
+        let ev = WinEvent {}
+        while Win32.pop_event(win_ctx, mut ev) != 0 {
+            let t_ms = now_seconds(start_ns) * 1000.0
+            if ev.kind == EVENT_MOUSE_MOVE {
+                if !paused && !benchmark {
+                    ctrl.pointer_move(ev.x.to_f64(), ev.y.to_f64(), t_ms)
+                    dirty = true
+                }
+            } else if ev.kind == EVENT_LEFT_DOWN {
+                if !paused && !benchmark {
+                    dirty = true
+                    down_x = ev.x
+                    down_y = ev.y
+                    held = true
+                    ctrl.press(.Left, ev.x.to_f64(), ev.y.to_f64(), t_ms)
+                }
+            } else if ev.kind == EVENT_LEFT_UP {
+                if !paused && !benchmark {
+                    dirty = true
+                    held = false
+                    if dragging {
+                        dragging = false
+                        ctrl.drop()
+                        yarn.release(t_ms / 1000.0)
+                    }
+                    let _ = Win32.laser_set(laser_handle, 1)
+                }
+            } else if ev.kind == EVENT_RIGHT_DOWN {
+                if !paused && !benchmark {
+                    dirty = true
+                    ctrl.press(.Right, ev.x.to_f64(), ev.y.to_f64(), t_ms)
+                }
+            } else if ev.kind == EVENT_MIDDLE_DOWN {
+                if !paused && !benchmark {
+                    dirty = true
+                    ctrl.press(.Both, ev.x.to_f64(), ev.y.to_f64(), t_ms)
+                }
+            } else if ev.kind == EVENT_WHEEL {
+                if !paused && !benchmark {
+                    dirty = true
+                    ctrl.scroll(ev.delta_x.to_f64(), ev.delta_y.to_f64(), t_ms)
+                }
+            } else if ev.kind == EVENT_DISPLAY_CHANGED {
+                cur_mon_handle = 0
+                dirty = true
+                if !benchmark { Win32.laser_invalidate(laser_handle) }
+            } else if ev.kind == EVENT_TRAY_DOUBLE_CLICK {
+                paused = !paused
+                toggled = true
+            } else if ev.kind == EVENT_TRAY_RIGHT_CLICK {
+                let autostart_on = Win32.autostart_get()
+                let cmd = Win32.show_context_menu(
+                    win_ctx,
+                    if coat.is_orange() { 1 } else { 0 },
+                    cat_size.pixels(),
+                    if paused { 1 } else { 0 },
+                    autostart_on,
+                    APP_VERSION
+                )
+                if cmd == MENU_TOGGLE_PAUSE {
+                    paused = !paused
+                    toggled = true
+                } else if cmd == MENU_EXIT {
+                    quit = true
+                } else if cmd == MENU_MEOW {
+                    if !paused { ctrl.meow(1.0) }
+                } else if cmd == MENU_TOGGLE_AUTOSTART {
+                    let next_on = if autostart_on != 0 { 0 } else { 1 }
+                    if Win32.autostart_set(next_on) == 0 {
+                        Win32.show_error_box("猫猫光标", "修改开机自动启动失败，若为全局安装请以管理员权限操作。")
+                    }
+                } else if cmd == MENU_CHECK_UPDATE {
+                    if Win32.update_check_async(win_ctx, UPDATE_REPO_OWNER, UPDATE_REPO_NAME, 1) == 0 {
+                        Win32.show_info_box("检查更新", "正在检查或下载更新，请稍候。")
+                    }
+                } else if cmd == MENU_COAT_BLACK {
+                    coat = .Black
+                    let _ = save_preferences(Preferences { coat, size: cat_size })
+                } else if cmd == MENU_COAT_ORANGE {
+                    coat = .Orange
+                    let _ = save_preferences(Preferences { coat, size: cat_size })
+                } else if cmd == MENU_SIZE_SMALL {
+                    cat_size = .Small
+                    ctrl.set_scale(cat_render_scale(cur_dpi, cat_size))
+                    let _ = save_preferences(Preferences { coat, size: cat_size })
+                } else if cmd == MENU_SIZE_MEDIUM {
+                    cat_size = .Medium
+                    ctrl.set_scale(cat_render_scale(cur_dpi, cat_size))
+                    let _ = save_preferences(Preferences { coat, size: cat_size })
+                } else if cmd == MENU_SIZE_LARGE {
+                    cat_size = .Large
+                    ctrl.set_scale(cat_render_scale(cur_dpi, cat_size))
+                    let _ = save_preferences(Preferences { coat, size: cat_size })
+                }
+                dirty = true
+            } else if ev.kind == EVENT_UPDATE_CHECK_DONE {
+                let status = ev.x
+                let manual = ev.y != 0
+                let body_len = Win32.update_result_len(win_ctx)
+                let body_str = if body_len > 0 {
+                    let buf = Vec.filled<u8>(body_len.to_u64(), 0u8)
+                    let got = Win32.update_take_result(win_ctx, mut buf.view_of_mut())
+                    if got > 0 {
+                        let used = buf.slice(0, got.to_u64())
+                        std.text.from_utf8_lossy(used.view_of())
+                    } else {
+                        ""
+                    }
+                } else {
+                    ""
+                }
+                if status != 200 || body_str.is_empty() {
+                    if manual {
+                        Win32.show_error_box("检查更新", "无法连接到 GitHub 检查更新，请检查网络后重试。")
+                    }
+                } else if parse_github_release(body_str, current_arch) is .Some(rel) {
+                    if is_newer_version(rel.tag, APP_VERSION) {
+                        let notes_block = if rel.notes.is_empty() { "" } else { "\n\n更新说明：\n${rel.notes}" }
+                        let prompt = "发现新版本 ${rel.tag}（当前版本 v$APP_VERSION，架构 $current_arch）$notes_block\n\n是否立即下载并自动安装更新？"
+                        if Win32.ask_yes_no("猫猫光标发现更新", prompt) != 0 {
+                            let started = Win32.update_download_async(win_ctx, rel.asset_url, rel.asset_name, rel.sha256_url)
+                            if started != 0 {
+                                downloading_update = true
+                                pending_release = .Some(move rel)
+                                shown_tip = "猫猫光标 · 正在下载更新..."
+                                let _ = Win32.tray_set_tip(win_ctx, shown_tip)
+                            } else {
+                                Win32.show_error_box("自动更新", "启动下载线程失败，请稍后重试。")
+                            }
+                        }
+                    } else if manual {
+                        Win32.show_info_box("检查更新", "当前已是最新版本 (v$APP_VERSION)。")
+                    }
+                } else if manual {
+                    Win32.show_info_box("检查更新", "暂未找到适用于当前架构 ($current_arch) 的正式发布版本。")
+                }
+            } else if ev.kind == EVENT_UPDATE_DOWNLOAD_DONE {
+                downloading_update = false
+                let ok = ev.x != 0
+                let path_len = Win32.update_download_path_len(win_ctx)
+                let installer_path = if ok && path_len > 0 {
+                    let buf = Vec.filled<u8>(path_len.to_u64(), 0u8)
+                    let got = Win32.update_take_download_path(win_ctx, mut buf.view_of_mut())
+                    if got > 0 {
+                        let used = buf.slice(0, got.to_u64())
+                        std.text.from_utf8_lossy(used.view_of())
+                    } else {
+                        ""
+                    }
+                } else {
+                    ""
+                }
+                if ok && !installer_path.is_empty() {
+                    if Win32.launch_installer(installer_path) != 0 {
+                        quit = true
+                    } else {
+                        Win32.show_error_box("自动更新", "安装包已下载但启动失败，请前往 GitHub Releases 手动更新。")
+                    }
+                } else {
+                    let fallback_url = if pending_release is .Some(r) {
+                        r.html_url
+                    } else {
+                        "https://github.com/$UPDATE_REPO_OWNER/$UPDATE_REPO_NAME/releases/latest"
+                    }
+                    if Win32.ask_yes_no("自动更新失败", "下载或校验安装包失败，是否打开浏览器前往 GitHub Releases 手动下载？") != 0 {
+                        let _ = Win32.open_url(fallback_url)
+                    }
+                }
+                pending_release = .None
+            } else if ev.kind == EVENT_TASKBAR_CREATED {
+                if !benchmark { let _ = Win32.tray_readd(win_ctx) }
+            } else if ev.kind == EVENT_QUIT {
+                quit = true
+            }
+        }
+
+        if quit { break }
+
+        let t = now_seconds(start_ns)
+        if !auto_check_started && !benchmark && t >= 5.0 {
+            auto_check_started = true
+            let _ = Win32.update_check_async(win_ctx, UPDATE_REPO_OWNER, UPDATE_REPO_NAME, 0)
+        }
+        if toggled {
+            held = false
+            if dragging {
+                dragging = false
+                ctrl.drop()
+                yarn.active = false
+                yarn.held = false
+            }
+            // Raw input stays off while paused, so mouse motion cannot wake the process.
+            let _ = Win32.set_pointer_capture(win_ctx, if paused { 0 } else { 1 })
+            if paused {
+                shown_tip = "猫猫光标 · 已暂停"
+                let _ = Win32.laser_set(laser_handle, 0)
+                if cat_visible { Win32.layer_hide(cat_hwnd); cat_visible = false }
+                if yarn_visible { Win32.layer_hide(yarn_hwnd); yarn_visible = false }
+                Win32.timer_cancel(timer_handle)
+            } else {
+                shown_tip = "猫猫光标"
+                cur_mon_handle = 0
+                dirty = true
+                frames = 0
+                report = t
+            }
+            let _ = Win32.tray_set_tip(win_ctx, shown_tip)
+        }
+        if !paused {
+            if dirty {
+                deadline = std.f64.min(deadline, last + FRAME_INTERVAL)
+                dirty = false
+            }
+            if t >= deadline && t - last >= FRAME_INTERVAL {
+                let work_start = std.perf.now_ns()
+                let wp = WinPoint { x: 700, y: 500 }
+                let _ = Win32.get_cursor_pos(mut wp)
+                let px = wp.x.to_f64()
+                let py = wp.y.to_f64()
+
+                if benchmark {
+                    if t >= 10.0 {
+                        let avg_fps = total.to_f64() / t
+                        let min_ms = shortest * 1000.0
+                        let work_avg = work_ns.to_f64() / 1_000_000.0 / std.f64.max(1.0, total.to_f64())
+                        let report_line = "seconds ${format_fixed3(t)} frames $total fps ${format_fixed3(avg_fps)} minimum_interval_ms ${format_fixed3(min_ms)} work_avg_ms ${format_fixed3(work_avg)} work_max_ms ${format_fixed3(worst_ns.to_f64() / 1_000_000.0)}\n"
+                        let write_res = try std.sys.write_text("benchmark.txt", report_line)
+                        if write_res.is_err() || shortest < FRAME_INTERVAL || total <= 0 {
+                            failed = true
+                        }
+                        break
+                    }
+                    px = 700.0 + 350.0 * std.f64.sin(t * 4.0)
+                    py = 600.0 + 210.0 * std.f64.sin(t * 6.0)
+                    ctrl.pointer_move(px, py, t * 1000.0)
+                    if t >= 3.0 && t < 6.0 && !dragging {
+                        dragging = true
+                        yarn.begin_drag(px, py, ctrl.scale, cur_left, cur_w, cur_top, cur_top + cur_h)
+                        let _ = ctrl.grab(yarn.r * 1.45 / ctrl.scale, yarn.r * COS_ELEV)
+                    } else if t >= 6.0 && dragging {
+                        dragging = false
+                        ctrl.drop()
+                        yarn.release(t)
+                    }
+                    coat = if t >= 7.0 { .Orange } else { .Black }
+                    if t >= 8.0 && !bench_rolled {
+                        bench_rolled = true
+                        ctrl.scroll(0.0, 480.0, t * 1000.0)
+                    }
+                    if t >= 8.8 && !bench_meowed {
+                        bench_meowed = true
+                        ctrl.meow(1.0)
+                    }
+                } else {
+                    if held && Win32.is_left_button_down() == 0 {
+                        held = false
+                        if dragging {
+                            dragging = false
+                            ctrl.drop()
+                            yarn.release(t)
+                        }
+                    }
+                    if held && !dragging && std.f64.hypot(px - down_x.to_f64(), py - down_y.to_f64()) >= 3.0 {
+                        dragging = true
+                        yarn.begin_drag(px, py, ctrl.scale, cur_left, cur_w, cur_top, cur_top + cur_h)
+                        let _ = ctrl.grab(yarn.r * 1.45 / ctrl.scale, yarn.r * COS_ELEV)
+                    }
+                    ctrl.pointer_move(px, py, t * 1000.0)
+                }
+
+                // Monitor / DPI tracking.
+                let wm = WinMonitor {}
+                let _ = Win32.monitor_from_point(px.to_i32(), py.to_i32(), mut wm)
+                let moved_screen = wm.handle != cur_mon_handle
+                    || (wm.dpi > 0.0 && wm.dpi != cur_dpi)
+                    || wm.left.to_f64() != cur_left
+                    || wm.top.to_f64() != cur_top
+                    || (wm.right - wm.left).to_f64() != cur_w
+                    || (wm.bottom - wm.top).to_f64() != cur_h
+                if moved_screen && wm.handle != 0 {
+                    cur_mon_handle = wm.handle
+                    cur_dpi = if wm.dpi > 0.0 { wm.dpi } else { 1.0 }
+                    cur_left = wm.left.to_f64()
+                    cur_top = wm.top.to_f64()
+                    cur_w = (wm.right - wm.left).to_f64()
+                    cur_h = (wm.bottom - wm.top).to_f64()
+                    ctrl.teleport_monitor(px, py, cat_render_scale(cur_dpi, cat_size), cur_left, cur_top, cur_w, cur_h)
+                    yarn.active = false
+                    yarn.held = false
+                    if dragging {
+                        dragging = false
+                        ctrl.drop()
+                    }
+                }
+
+                let dt = clamp_f64(t - last, 0.001, 0.05)
+                let upd = ctrl.update(dt, t * 1000.0)
+
+                // Update & render 3D yarn ball when active.
+                if yarn.active {
+                    if yarn.held {
+                        yarn.grip_time += dt
+                        let g = if upd.has_grip { upd.grip_g } else { 0.0 }
+                        let ang = upd.pose.root.yaw
+                        let hx = upd.hotspot_x
+                        let hy = upd.hotspot_y + yarn.r * COS_ELEV
+                        let gx = if upd.has_grip { upd.grip_x + std.f64.sin(ang) * yarn.r * 0.85 } else { hx }
+                        let gy = if upd.has_grip { upd.grip_y + std.f64.cos(ang) * yarn.r * 0.85 * SIN_ELEV } else { hy }
+                        let tx = hx + g * (gx - hx)
+                        let ty = hy + g * (gy - hy)
+                        let blend = std.f64.max(1.0 - std.f64.exp(-dt / 0.035), std.f64.min(1.0, yarn.grip_time / 0.3))
+                        yarn.carry(yarn.x + (tx - yarn.x) * blend, yarn.z + (ty / SIN_ELEV - yarn.z) * blend, dt)
+                    } else if t - yarn.released_at >= 0.9 {
+                        yarn.active = false
+                    }
+                }
+
+                if yarn.active {
+                    yarn.update_tuck(upd.has_grip, upd.x, upd.y, upd.scale)
+                    yarn.step(dt)
+                    let yw = yarn.window()
+                    let y_wx = std.f64.round(yarn.x).to_i32() - yw.anchor_x
+                    let y_wy = std.f64.round(yarn.z * SIN_ELEV).to_i32() - yw.anchor_y
+                    let y_alpha: i32 = if yarn.held {
+                        255
+                    } else {
+                        let fade = std.f64.min(1.0, (0.9 - (t - yarn.released_at)) / 0.5)
+                        clamp_f64(255.0 * fade, 0.0, 255.0).to_i32()
+                    }
+                    if Win32.d2d_begin(yarn_canvas, yw.w, yw.h) == 0 { failed = true; break }
+                    yarn.draw(yarn_canvas, y_wx.to_f64(), y_wy.to_f64())
+                    if Win32.d2d_end_present(yarn_canvas, yarn_hwnd, y_wx, y_wy, y_alpha, if !yarn_visible { 1 } else { 0 }) == 0 {
+                        failed = true
+                        break
+                    }
+                    let front = yarn.is_in_front(upd.y)
+                    if !yarn_visible || front != yarn_front {
+                        Win32.layer_order(yarn_hwnd, cat_hwnd, if front { 1 } else { 0 })
+                        yarn_front = front
+                    }
+                    yarn_visible = true
+                } else if yarn_visible {
+                    Win32.layer_hide(yarn_hwnd)
+                    yarn_visible = false
+                }
+
+                // Render real-time procedural 3D cat onto Direct2D layered surface.
+                let cw = cat_window(upd.scale)
+                let win_x = std.f64.round(upd.x).to_i32() - cw.anchor_x
+                let win_y = std.f64.round(upd.y).to_i32() - cw.anchor_y
+
+                if Win32.d2d_begin(cat_canvas, cw.w, cw.h) == 0 { failed = true; break }
+                rig.draw(cat_canvas, upd.pose, coat, cw.anchor_x.to_f64(), cw.anchor_y.to_f64(), upd.scale)
+                if Win32.d2d_end_present(cat_canvas, cat_hwnd, win_x, win_y, 255, if !cat_visible { 1 } else { 0 }) == 0 {
+                    failed = true
+                    break
+                }
+                cat_visible = true
+
+                if !benchmark {
+                    let laser_mode: i32 = if dragging { 2 } else { 1 }
+                    if Win32.laser_set(laser_handle, laser_mode) == 0 {
+                        failed = true
+                        break
+                    }
+                }
+
+                let spent = std.perf.now_ns() - work_start
+                work_ns += spent
+                if spent > worst_ns { worst_ns = spent }
+
+                let period = adaptive_period(upd, yarn.active)
+                if total > 0 {
+                    shortest = std.f64.min(shortest, t - last)
+                }
+                total += 1
+                frames += 1
+                last = t
+                deadline = t + std.f64.max(FRAME_INTERVAL, period)
+
+                if !benchmark && !downloading_update && t - report >= 2.0 {
+                    let fps = frames.to_f64() / (t - report)
+                    frames = 0
+                    report = t
+                    let tip = "猫猫光标 · ${format_fixed1(fps)} FPS"
+                    if tip != shown_tip {
+                        let _ = Win32.tray_set_tip(win_ctx, tip)
+                        shown_tip = move tip
+                    }
+                }
+            }
+
+            // Never catch up with a burst after a missed deadline.
+            if armed != deadline {
+                let remaining = deadline - now_seconds(start_ns)
+                let ticks = std.f64.ceil(remaining * 10_000_000.0).to_i64()
+                let due: i64 = if ticks < 1 { -1 } else { -ticks }
+                if Win32.timer_set_relative_100ns(timer_handle, due) == 0 {
+                    failed = true
+                    break
+                }
+                armed = deadline
+            }
+        } else {
+            armed = -1.0
+        }
+
+        let wait_res = Win32.wait_timer_or_input(win_ctx, timer_handle, guard_handle)
+        if wait_res == WAIT_TIMEOUT_OR_TIMER {
+            armed = -1.0
+        }
+        if wait_res == WAIT_FAILED || (!benchmark && wait_res == WAIT_GUARD_EXITED) {
+            failed = true
+            break
+        }
+    }
+
+    cleanup_resources(win_ctx, laser_handle, timer_handle, cat_canvas, yarn_canvas)
+    if failed { 1 } else { 0 }
+}

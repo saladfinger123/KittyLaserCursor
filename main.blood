@@ -1,0 +1,124 @@
+namespace catcursor
+
+/// CLI modes supported by CatCursor (matching upstream Windows v1.2.0).
+@derive(Copy, Eq)
+pub enum RunMode {
+    Normal
+    Benchmark
+    Restore
+    CheckUpdate
+    Guard { parent: u64, active: u64 }
+    Invalid
+}
+
+/// Parse command-line arguments (note: `std.os.args()[0]` is the first argument, not argv[0]).
+pub fn parse_run_mode(args: [str]) -> RunMode {
+    if args.len() == 0 {
+        return .Normal
+    }
+    let first = args[0]
+    if first == "--restore" {
+        return .Restore
+    }
+    if first == "--benchmark" {
+        return .Benchmark
+    }
+    if first == "--check-update" {
+        return .CheckUpdate
+    }
+    if first == "--guard" {
+        if args.len() < 3 {
+            return .Invalid
+        }
+        let p: Option<u64> = try std.num.parse_u64(args[1])
+        let a: Option<u64> = try std.num.parse_u64(args[2])
+        if p is .Some(parent) && a is .Some(active) {
+            return .Guard { parent, active }
+        }
+        return .Invalid
+    }
+    .Normal
+}
+
+priv fn write_optional_report(args: [str], text: str) -> bool needs { std.sys.Fs } {
+    if args.len() < 2 { return true }
+    try {
+        std.sys.write_text(args[1], text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn run_check_update_cli(args: [str]) -> u8 needs { Win32, std.sys.Fs } {
+    let arch = if Win32.arch_is_arm64() != 0 { "arm64" } else { "x64" }
+    let api_url = "https://api.github.com/repos/$UPDATE_REPO_OWNER/$UPDATE_REPO_NAME/releases/latest"
+    let buf = Vec.filled<u8>(262144u64, 0u8)
+    let got = Win32.http_get_sync(api_url, mut buf.view_of_mut())
+    if got <= 0 {
+        let _ = write_optional_report(args, "status=error code=$got\n")
+        return 1
+    }
+    let used = buf.slice(0, got.to_u64())
+    let json_text = std.text.from_utf8_lossy(used.view_of())
+    let .Some(rel) = parse_github_release(json_text, arch) else {
+        let _ = write_optional_report(args, "status=no_asset arch=$arch\n")
+        return 1
+    }
+    let sha_hex = ""
+    if !rel.sha256_url.is_empty() {
+        let sbuf = Vec.filled<u8>(65536u64, 0u8)
+        let sgot = Win32.http_get_sync(rel.sha256_url, mut sbuf.view_of_mut())
+        if sgot > 0 {
+            let sused = sbuf.slice(0, sgot.to_u64())
+            let sums_text = std.text.from_utf8_lossy(sused.view_of())
+            if find_expected_sha256(sums_text, rel.asset_name) is .Some(h) {
+                sha_hex = move h
+            }
+        }
+    }
+    let newer = is_newer_version(rel.tag, APP_VERSION)
+    let state = if newer { "update_available" } else { "up_to_date" }
+    let report = "status=$state\ncurrent=v$APP_VERSION\nlatest=${rel.tag}\narch=$arch\nasset=${rel.asset_name}\nurl=${rel.asset_url}\nsha256=$sha_hex\n"
+    if !write_optional_report(args, report) { return 1 }
+    if newer { 10 } else { 0 }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
+    provide { Win32 } {
+        let args = std.os.args()
+        let mode = parse_run_mode(args)
+        match mode {
+            .Restore => {
+                if Win32.restore_cursor_scheme() != 0 { 0 } else { 1 }
+            }
+            .CheckUpdate => run_check_update_cli(args)
+            .Guard { parent, active } => {
+                if Win32.guard_wait(parent, active) == 0 { 0 } else { 1 }
+            }
+            .Invalid => 1
+            .Benchmark => {
+                if Win32.init_dpi_and_com() == 0 { return 1 }
+                let code = run_app(true)
+                Win32.uninit_com()
+                code
+            }
+            .Normal => {
+                let single = Win32.acquire_single_instance()
+                if single == 0 { return 2 }
+                if Win32.init_dpi_and_com() == 0 {
+                    Win32.close_handle(single)
+                    return 1
+                }
+                let code = run_app(false)
+                if code != 0 {
+                    let _ = Win32.restore_cursor_scheme()
+                    Win32.show_error_box("猫猫光标", "猫猫光标运行失败，已尝试恢复系统指针。")
+                }
+                Win32.uninit_com()
+                Win32.close_handle(single)
+                code
+            }
+        }
+    }
+}

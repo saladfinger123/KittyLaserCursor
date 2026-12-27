@@ -1,0 +1,1368 @@
+namespace catcursor
+
+pub const PAW_HIT_TIME: f64 = 0.4
+pub const PAW_REACH_X: f64 = 5.0
+pub const PAW_REACH_Z: f64 = 40.0
+pub const WALK_STRIDE: f64 = 40.0
+pub const RUN_STRIDE: f64 = 100.0
+pub const MEOW_UP: f64 = 0.17
+pub const MEOW_DOWN: f64 = 0.72
+pub const MEOW_END: f64 = 0.95
+
+@derive(Copy, Eq, Show)
+pub enum ClipId {
+    Idle
+    Walk
+    Run
+    Sit
+    Loading
+    LieDown
+    Sleep
+    Wake
+    PawLeft
+    PawRight
+    PawBoth
+    SpinFall
+    Purr360
+    Stretch
+    Meow
+    Roll
+}
+
+pub fn ClipId.duration(id: ClipId) -> f64 {
+    match id {
+        .Idle => 4.0
+        .Walk => 0.72
+        .Run => 0.44
+        .Sit => 4.0
+        .Loading => 3.2
+        .LieDown => 2.1
+        .Sleep => 3.6
+        .Wake => 2.8
+        .PawLeft => 0.42
+        .PawRight => 0.42
+        .PawBoth => 0.52
+        .SpinFall => 3.6
+        .Purr360 => 2.6
+        .Stretch => 2.8
+        .Meow => 1.1
+        .Roll => 0.64
+    }
+}
+
+pub fn ClipId.is_loop(id: ClipId) -> bool {
+    match id {
+        .Idle | .Walk | .Run | .Sit | .Loading | .Sleep | .Stretch | .Roll => true
+        .LieDown | .Wake | .PawLeft | .PawRight | .PawBoth | .SpinFall | .Purr360 | .Meow => false
+    }
+}
+
+pub struct Keyframe {
+    pub t: f64
+    pub pose: Pose
+    pub hit: bool = false
+}
+
+@derive(Copy)
+pub struct KeyframeLag {
+    pub head: f64 = 0.0
+    pub ear_l: f64 = 0.0
+    pub ear_r: f64 = 0.0
+    pub tail: f64 = 0.0
+}
+
+/// Precomputed Fritsch-Carlson monotone cubic Hermite spline (PCHIP) over 66 pose channels,
+/// matching `uq()` in CatClips.
+pub struct KeyframeSeq {
+    pub times: Vec<f64>
+    pub vals: Vec<f64>
+    pub mi: Vec<f64>
+    pub mo: Vec<f64>
+    pub lag: KeyframeLag
+}
+
+pub fn KeyframeSeq.build(keys: Vec<Keyframe>, lag: KeyframeLag) -> KeyframeSeq {
+    let q = keys.len()
+    let times: Vec<f64> = Vec.with_capacity(q)
+    for i in 0..q {
+        times.push(keys[i].t)
+    }
+    let vals = Vec.filled<f64>(CHANNEL_COUNT * q, 0.0)
+    let mi = Vec.filled<f64>(CHANNEL_COUNT * q, 0.0)
+    let mo = Vec.filled<f64>(CHANNEL_COUNT * q, 0.0)
+    let tmp = Vec.filled<f64>(CHANNEL_COUNT, 0.0)
+    for k in 0..q {
+        keys[k].pose.pack(mut tmp.view_of_mut())
+        for ch in 0..CHANNEL_COUNT {
+            vals[ch * q + k] = tmp[ch]
+        }
+    }
+    let slopes = Vec.filled<f64>(q, 0.0)
+    for ch in 0..CHANNEL_COUNT {
+        let base = ch * q
+        for p in 0..(q - 1) {
+            slopes[p] = (vals[base + p + 1] - vals[base + p]) / (times[p + 1] - times[p])
+        }
+        for p in 1..(q - 1) {
+            if keys[p].hit {
+                mi[base + p] = 2.0 * slopes[p - 1]
+                mo[base + p] = 0.0
+            } else if slopes[p - 1] * slopes[p] > 0.0 {
+                let h0 = times[p] - times[p - 1]
+                let h1 = times[p + 1] - times[p]
+                let w0 = 2.0 * h1 + h0
+                let w1 = h1 + 2.0 * h0
+                let m = (w0 + w1) / (w0 / slopes[p - 1] + w1 / slopes[p])
+                mi[base + p] = m
+                mo[base + p] = m
+            }
+        }
+    }
+    KeyframeSeq { times, vals, mi, mo, lag }
+}
+
+priv fn lag_for_channel(lag: KeyframeLag, ch: u64) -> f64 {
+    let grp = channel_lag_group(ch)
+    if grp == 1 { lag.head }
+    else if grp == 2 { lag.ear_l }
+    else if grp == 3 { lag.ear_r }
+    else if grp == 4 { lag.tail }
+    else { 0.0 }
+}
+
+pub fn KeyframeSeq.eval(seq: KeyframeSeq, t: f64) -> Pose {
+    let q = seq.times.len()
+    let out: [f64; 66] = [0.0; 66]
+    for ch in 0..CHANNEL_COUNT {
+        let f_lag = lag_for_channel(seq.lag, ch)
+        let u = if f_lag != 0.0 {
+            clamp_f64(t - f_lag * smoothstep(0.0, 3.0 * f_lag, t) * (1.0 - smoothstep(1.0 - 3.0 * f_lag, 1.0, t)), 0.0, 1.0)
+        } else {
+            t
+        }
+        let k: u64 = 0
+        while k < q - 2 && u >= seq.times[k + 1] {
+            k += 1
+        }
+        let h = seq.times[k + 1] - seq.times[k]
+        let s = clamp_f64((u - seq.times[k]) / h, 0.0, 1.0)
+        let s2 = s * s
+        let s3 = s2 * s
+        let base = ch * q
+        let v0 = seq.vals[base + k]
+        let v1 = seq.vals[base + k + 1]
+        let m0 = seq.mo[base + k]
+        let m1 = seq.mi[base + k + 1]
+        out[ch] = (2.0 * s3 - 3.0 * s2 + 1.0) * v0
+            + (s3 - 2.0 * s2 + s) * h * m0
+            + (3.0 * s2 - 2.0 * s3) * v1
+            + (s3 - s2) * h * m1
+    }
+    let res = Pose.rest()
+    res.unpack(out)
+    res
+}
+
+/// Precomputed clip tables so zero spline rebuilding happens during animation.
+pub struct ClipBank {
+    pub lie_down_seq: KeyframeSeq
+    pub wake_seq: KeyframeSeq
+    pub paw_left_wide: KeyframeSeq
+    pub paw_left_narrow: KeyframeSeq
+    pub paw_right_wide: KeyframeSeq
+    pub paw_right_narrow: KeyframeSeq
+    pub paw_both_seq: KeyframeSeq
+    pub purr_seq: KeyframeSeq
+    pub spin_fall_seq: KeyframeSeq
+    pub spin_yaw_lut: Vec<f64>
+}
+
+pub fn clip_idle(a: f64) -> Pose {
+    let t = Pose.stand_idle_base()
+    let q = 0.5 - 0.5 * cos_turn(2.0 * a)
+    t.chest.y += 0.9 * q
+    t.pelvis.y += 0.5 * q
+    t.head.y += 1.4 * (0.5 - 0.5 * cos_turn(2.0 * a - 0.08))
+    t.head.x += 0.9 * sin_turn(a)
+    t.head.yaw += 6.0 * DEG * bump(a, 0.62, 0.2)
+    t.head.roll += 4.0 * DEG * bump(a, 0.62, 0.22)
+    t.pelvis.x += 0.7 * sin_turn(a)
+    t.chest.x += 0.7 * sin_turn(a)
+    t.tail.side += 14.0 * DEG * sin_turn(a)
+    t.tail.curl_side += 30.0 * DEG * sin_turn(a - 0.14)
+    t.tail.curl_up += 8.0 * DEG * sin_turn(2.0 * a - 0.2)
+    t.eyes.open = 1.0 - bump(a, 0.3, 0.035)
+    let s = bump(a, 0.545, 0.022) + 0.7 * bump(a, 0.6, 0.022)
+    t.ear_l.splay += 24.0 * DEG * s
+    t.ear_l.pitch += 14.0 * DEG * s
+    t
+}
+
+@derive(Copy)
+priv struct StrideSample {
+    z: f64
+    y: f64
+    curl: f64
+    swing: f64
+}
+
+priv fn stride_sample(phase_raw: f64, stride: f64, duty: f64, lift: f64) -> StrideSample {
+    let a = frac(phase_raw)
+    let half = stride * duty * 0.5
+    if a < duty {
+        return StrideSample { z: half - stride * a, y: 0.0, curl: 0.0, swing: 0.0 }
+    }
+    let i = (a - duty) / (1.0 - duty)
+    let n = 1.0 - duty
+    let g = -stride * n
+    let m = i * i
+    let k = m * i
+    let f = (2.0 * k - 3.0 * m + 1.0) * (-half) + (k - 2.0 * m + i) * g + (3.0 * m - 2.0 * k) * half + (k - m) * g
+    let sy = std.f64.sin(std.f64.PI * std.f64.pow(i, 0.85))
+    let l = lift * std.f64.pow(std.f64.max(0.0, sy), 1.25)
+    let sc = std.f64.sin(std.f64.PI * std.f64.pow(i, 0.7))
+    StrideSample { z: f, y: l, curl: sc * sc, swing: std.f64.sin(std.f64.PI * i) }
+}
+
+pub fn clip_walk(a: f64) -> Pose {
+    let t = Pose.stand()
+    let s_bl = stride_sample(a - 0.0, WALK_STRIDE, 0.62, 9.0)
+    let s_fl = stride_sample(a - 0.25, WALK_STRIDE, 0.62, 10.5)
+    let s_br = stride_sample(a - 0.5, WALK_STRIDE, 0.62, 9.0)
+    let s_fr = stride_sample(a - 0.75, WALK_STRIDE, 0.62, 10.5)
+
+    t.leg_bl.z += s_bl.z
+    t.leg_bl.y = s_bl.y
+    t.leg_bl.curl = 0.8 * s_bl.curl
+    t.leg_bl.x = 8.6 - 1.4 * s_bl.swing
+
+    t.leg_fl.z += s_fl.z
+    t.leg_fl.y = s_fl.y
+    t.leg_fl.curl = 0.8 * s_fl.curl
+    t.leg_fl.x = 8.6 - 1.4 * s_fl.swing
+
+    t.leg_br.z += s_br.z
+    t.leg_br.y = s_br.y
+    t.leg_br.curl = 0.8 * s_br.curl
+    t.leg_br.x = -(8.6 - 1.4 * s_br.swing)
+
+    t.leg_fr.z += s_fr.z
+    t.leg_fr.y = s_fr.y
+    t.leg_fr.curl = 0.8 * s_fr.curl
+    t.leg_fr.x = -(8.6 - 1.4 * s_fr.swing)
+
+    t.pelvis.y = 27.4 + 1.3 * cos_turn(2.0 * a - 0.62)
+    t.chest.y = 29.0 + 1.3 * cos_turn(2.0 * a - 0.62 - 0.5)
+    t.pelvis.x = 1.6 * cos_turn(a - 0.31)
+    t.chest.x = 1.4 * cos_turn(a - 0.56)
+    t.pelvis.roll = 6.0 * DEG * cos_turn(a - 0.31)
+    t.chest.roll = 5.0 * DEG * cos_turn(a - 0.56)
+    t.head.y = 52.0 + 1.2 * cos_turn(2.0 * a - 1.28)
+    t.head.z = 24.5 + 0.8 * cos_turn(2.0 * a - 0.3)
+    t.head.x = 1.0 * cos_turn(a - 0.62)
+    t.head.pitch = 3.0 * DEG + 2.2 * DEG * cos_turn(2.0 * a - 0.2)
+    t.head.roll = -2.0 * DEG * cos_turn(a - 0.6)
+    let ep = 5.0 * DEG + 3.0 * DEG * cos_turn(2.0 * a - 0.45)
+    t.ear_l.pitch = ep
+    t.ear_r.pitch = ep
+    t.tail.lift = 48.0 * DEG + 4.0 * DEG * cos_turn(2.0 * a - 0.8)
+    t.tail.curl_up = 62.0 * DEG + 9.0 * DEG * cos_turn(2.0 * a - 1.05)
+    t.tail.side = 12.0 * DEG * cos_turn(a - 0.45)
+    t.tail.curl_side = 30.0 * DEG * cos_turn(a - 0.68)
+    t
+}
+
+pub fn clip_run(a: f64) -> Pose {
+    let t = Pose.stand()
+    let q = cos_turn(a - 0.36)
+    let s = 0.5 + 0.5 * cos_turn(2.0 * a - 0.74)
+
+    let g_bl = stride_sample(a - 0.0, RUN_STRIDE, 0.27, 12.0)
+    let g_br = stride_sample(a - 0.07, RUN_STRIDE, 0.27, 12.0)
+    let g_fr = stride_sample(a - 0.43, RUN_STRIDE, 0.27, 13.0)
+    let g_fl = stride_sample(a - 0.51, RUN_STRIDE, 0.27, 13.0)
+
+    t.leg_bl.z = -16.0 + g_bl.z
+    t.leg_bl.y = g_bl.y
+    t.leg_bl.curl = 0.9 * g_bl.curl
+    t.leg_bl.x = 9.0
+
+    t.leg_br.z = -16.0 + g_br.z
+    t.leg_br.y = g_br.y
+    t.leg_br.curl = 0.9 * g_br.curl
+    t.leg_br.x = -9.0
+
+    t.leg_fr.z = 22.0 + g_fr.z
+    t.leg_fr.y = g_fr.y
+    t.leg_fr.curl = 0.9 * g_fr.curl
+    t.leg_fr.x = -7.5
+
+    t.leg_fl.z = 22.0 + g_fl.z
+    t.leg_fl.y = g_fl.y
+    t.leg_fl.curl = 0.9 * g_fl.curl
+    t.leg_fl.x = 7.5
+
+    t.pelvis.y = 26.0 + 4.0 * s + 4.5 * cos_turn(a - 0.86)
+    t.chest.y = 27.0 + 4.0 * s + 4.0 * cos_turn(a - 0.3)
+    t.pelvis.z = -16.0 - 4.5 * q
+    t.chest.z = 14.0 + 5.0 * q
+    t.head.y = 47.0 + 4.0 * s + 2.6 * cos_turn(a - 0.36)
+    t.head.z = 27.0 + 5.0 * q
+    t.head.pitch = 7.0 * DEG - 6.0 * DEG * cos_turn(a - 0.42)
+    let ep = 18.0 * DEG + 7.0 * DEG * cos_turn(a - 0.62)
+    t.ear_l.pitch = ep
+    t.ear_r.pitch = ep
+    t.ear_l.splay = 6.0 * DEG
+    t.ear_r.splay = 6.0 * DEG
+    t.tail.lift = 20.0 * DEG + 13.0 * DEG * cos_turn(a - 0.16)
+    t.tail.curl_up = 12.0 * DEG + 28.0 * DEG * cos_turn(a - 0.42)
+    t.tail.side = 5.0 * DEG * sin_turn(a)
+    t.tail.curl_side = 10.0 * DEG * sin_turn(a - 0.15)
+    t.tail.wave = 0.1
+    t.tail.phase = -std.f64.TAU * a
+    t.shadow.scale = 1.0 - 0.1 * s
+    t.shadow.alpha = 1.0 - 0.15 * s
+    t
+}
+
+priv fn sit_base() -> Pose {
+    let p = Pose.rest()
+    p.pelvis.y = 14.0
+    p.pelvis.z = -6.0
+    p.chest.y = 33.0
+    p.chest.z = 3.5
+    p.head.y = 62.5
+    p.head.z = 12.0
+    p.head.yaw = 0.47
+    p.head.roll = 0.15
+    p.head.pitch = -0.04
+    p.leg_fl.x = 7.5
+    p.leg_fl.z = 18.0
+    p.leg_fr.x = -7.5
+    p.leg_fr.z = 18.0
+    p.leg_bl.x = 16.0
+    p.leg_bl.z = 8.0
+    p.leg_br.x = -16.0
+    p.leg_br.z = 8.0
+    p.tail.lift = 0.0
+    p.tail.side = 2.35
+    p.tail.curl_up = 0.0
+    p.tail.curl_side = -2.1
+    p
+}
+
+pub fn clip_sit(a: f64) -> Pose {
+    let t = sit_base()
+    let q = 0.5 - 0.5 * cos_turn(2.0 * a)
+    t.chest.y += 0.9 * q
+    t.head.y += 1.3 * (0.5 - 0.5 * cos_turn(2.0 * a - 0.08))
+    t.head.x += 0.5 * sin_turn(a)
+    t.head.roll += 3.0 * DEG * sin_turn(a)
+    t.tail.curl_side += 16.0 * DEG * sin_turn(a - 0.1)
+    t.tail.side += 4.0 * DEG * sin_turn(a)
+    t.tail.curl_up += 14.0 * DEG * bump(a, 0.55, 0.13)
+    t.eyes.open = 1.0 - bump(a, 0.4, 0.035)
+    let s = bump(a, 0.7, 0.025)
+    t.ear_r.splay += 22.0 * DEG * s
+    t.ear_r.pitch += 12.0 * DEG * s
+    t
+}
+
+pub fn clip_loading(a: f64) -> Pose {
+    let t = sit_base()
+    let q = 0.5 - 0.5 * cos_turn(2.0 * a)
+    t.chest.y += 0.8 * q
+    t.head.y += 1.3 * (0.5 - 0.5 * cos_turn(2.0 * a - 0.08))
+    let s = window_pulse(a, 0.12, 0.46, 0.09)
+    let o = window_pulse(a, 0.58, 0.92, 0.09)
+    t.head.roll += 9.0 * DEG * s - 8.0 * DEG * o
+    t.head.x += 1.6 * s - 1.4 * o
+    t.ear_l.splay += 5.0 * DEG * s
+    t.ear_r.splay += 5.0 * DEG * o
+    t.eyes.look_x = 0.0
+    t.eyes.open = 1.0 - bump(a, 0.53, 0.03)
+    t.tail.curl_side += 16.0 * DEG * sin_turn(a - 0.1)
+    t.tail.side += 4.0 * DEG * sin_turn(a)
+    t.spinner.alpha = 1.0
+    t.spinner.phase = frac(0.75 + 4.0 * a)
+    t
+}
+
+priv fn sleep_base() -> Pose {
+    let p = Pose.rest()
+    p.pelvis.x = 6.0
+    p.pelvis.y = 12.0
+    p.pelvis.z = -15.0
+    p.chest.x = -2.0
+    p.chest.y = 12.0
+    p.chest.z = 5.0
+    p.head.x = 4.0
+    p.head.y = 14.0
+    p.head.z = 22.0
+    p.head.yaw = 52.0 * DEG
+    p.head.pitch = 10.0 * DEG
+    p.head.roll = 14.0 * DEG
+    p.ear_l.pitch = 8.0 * DEG
+    p.ear_l.splay = 6.0 * DEG
+    p.ear_r.pitch = 8.0 * DEG
+    p.ear_r.splay = 4.0 * DEG
+    p.leg_fl.x = 13.0
+    p.leg_fl.z = 9.0
+    p.leg_fl.curl = 1.0
+    p.leg_fr.x = -4.0
+    p.leg_fr.z = 16.0
+    p.leg_fr.curl = 1.0
+    p.leg_bl.x = 17.0
+    p.leg_bl.z = 1.0
+    p.leg_bl.curl = 0.6
+    p.leg_br.x = -9.0
+    p.leg_br.z = -10.0
+    p.leg_br.curl = 0.6
+    p.tail.lift = -10.0 * DEG
+    p.tail.side = 84.0 * DEG
+    p.tail.curl_up = 0.0
+    p.tail.curl_side = 140.0 * DEG
+    p.eyes.open = 0.0
+    p.shadow.scale = 1.05
+    p
+}
+
+pub fn clip_sleep(a: f64) -> Pose {
+    let t = sleep_base()
+    let q = 0.5 - 0.5 * cos_turn(a)
+    t.root.squash = 1.0 + 0.035 * q
+    t.chest.y += 1.3 * q
+    t.pelvis.y += 1.0 * q
+    t.head.y += 0.7 * (0.5 - 0.5 * cos_turn(a - 0.08))
+    t.tail.curl_side += 5.0 * DEG * q
+    let s = bump(a, 0.72, 0.03) + 0.6 * bump(a, 0.79, 0.03)
+    t.ear_l.splay += 14.0 * DEG * s
+    t.fx.zzz = 1.0
+    t.fx.phase = a
+    t
+}
+
+priv fn add_head_shake(mut p: Pose, t: f64, q0: f64, q1: f64, cycles: f64) {
+    if t <= q0 || t >= q1 { return }
+    let i = (t - q0) / (q1 - q0)
+    let n = std.f64.pow(std.f64.max(0.0, std.f64.sin(std.f64.PI * i)), 1.2)
+    let g = sin_turn(cycles * i)
+    let m = sin_turn(cycles * i - 0.16)
+    p.head.roll += 15.0 * DEG * n * g
+    p.head.yaw += 13.0 * DEG * n * g
+    p.ear_l.splay += 20.0 * DEG * n * (0.6 - m)
+    p.ear_r.splay += 20.0 * DEG * n * (0.6 + m)
+    p.chest.roll += 4.0 * DEG * n * sin_turn(cycles * i - 0.1)
+    p.tail.curl_side -= 14.0 * DEG * n * sin_turn(cycles * i - 0.3)
+    p.eyes.open *= 1.0 - 0.95 * smoothstep(0.0, 0.2, i) * (1.0 - smoothstep(0.8, 1.0, i))
+}
+
+priv fn build_lie_down_seq() -> KeyframeSeq {
+    let bq = clip_idle(0.0)
+    let sa = sleep_base()
+    let sleep0 = clip_sleep(0.0)
+
+    let k_sit = sit_base()
+    k_sit.eyes.open = 1.0
+    k_sit.head.pitch = 3.0 * DEG
+
+    let k_sit_dip = k_sit.clone()
+    k_sit_dip.head.y = 61.0
+
+    let k_crouch = sit_base()
+    k_crouch.pelvis.y = 11.0
+    k_crouch.pelvis.z = -12.0
+    k_crouch.chest.y = 12.0
+    k_crouch.chest.z = 6.0
+    k_crouch.head.y = 32.0
+    k_crouch.head.z = 16.0
+    k_crouch.head.pitch = 6.0 * DEG
+    k_crouch.head.yaw = 8.0 * DEG
+    k_crouch.leg_fl.x = 8.0
+    k_crouch.leg_fl.z = 24.0
+    k_crouch.leg_fr.x = -8.0
+    k_crouch.leg_fr.z = 24.0
+    k_crouch.leg_bl.x = 13.0
+    k_crouch.leg_bl.z = -5.0
+    k_crouch.leg_br.x = -12.0
+    k_crouch.leg_br.z = -6.0
+    k_crouch.tail.side = 112.0 * DEG
+    k_crouch.tail.curl_side = 0.0
+    k_crouch.eyes.open = 0.78
+
+    let k_curl = sa.clone()
+    k_curl.pelvis.y = 13.0
+    k_curl.chest.y = 13.0
+    k_curl.head.y = 22.0
+    k_curl.head.x = 5.0
+    k_curl.head.z = 21.0
+    k_curl.head.yaw = 36.0 * DEG
+    k_curl.head.roll = 5.0 * DEG
+    k_curl.head.pitch = 2.0 * DEG
+    k_curl.leg_fl.z = 19.0
+    k_curl.leg_fl.curl = 0.6
+    k_curl.leg_fr.z = 19.0
+    k_curl.leg_fr.curl = 0.6
+    k_curl.tail.curl_side = 100.0 * DEG
+    k_curl.eyes.open = 0.08
+
+    let k_settle = sleep0.clone()
+    k_settle.root.squash = 0.95
+    k_settle.head.y = 13.2
+    k_settle.fx.zzz = 0.0
+
+    KeyframeSeq.build(
+        [
+            Keyframe { t: 0.0, pose: bq },
+            Keyframe { t: 0.26, pose: k_sit },
+            Keyframe { t: 0.36, pose: k_sit_dip },
+            Keyframe { t: 0.58, pose: k_crouch },
+            Keyframe { t: 0.78, pose: k_curl },
+            Keyframe { t: 0.9, pose: k_settle },
+            Keyframe { t: 1.0, pose: sleep0 },
+        ],
+        KeyframeLag { tail: 0.05, ear_l: 0.03, ear_r: 0.03, head: 0.02 }
+    )
+}
+
+priv fn build_wake_seq() -> KeyframeSeq {
+    let bq = clip_idle(0.0)
+    let sa = sleep_base()
+    let sleep0 = clip_sleep(0.0)
+
+    let k_peek = sa.clone()
+    k_peek.head.y = 24.0
+    k_peek.head.x = 8.0
+    k_peek.head.yaw = 26.0 * DEG
+    k_peek.head.roll = 4.0 * DEG
+    k_peek.head.pitch = 0.0
+    k_peek.eyes.open = 0.55
+    k_peek.fx.zzz = 0.0
+
+    let k_peek2 = k_peek.clone()
+    k_peek2.head.y = 24.6
+
+    let k_rise = bq.clone()
+    k_rise.pelvis.y = 21.0
+    k_rise.pelvis.z = -14.0
+    k_rise.chest.y = 19.0
+    k_rise.chest.z = 7.0
+    k_rise.head.y = 40.0
+    k_rise.head.z = 18.0
+    k_rise.head.pitch = 4.0 * DEG
+    k_rise.leg_fl.z = 20.0
+    k_rise.leg_fr.z = 20.0
+    k_rise.tail.lift = 30.0 * DEG
+    k_rise.tail.side = 20.0 * DEG
+    k_rise.tail.curl_side = 30.0 * DEG
+    k_rise.eyes.open = 0.6
+
+    let k_bow = bq.clone()
+    k_bow.pelvis.y = 32.0
+    k_bow.pelvis.z = -18.0
+    k_bow.chest.y = 13.0
+    k_bow.chest.z = 7.0
+    k_bow.head.y = 27.0
+    k_bow.head.z = 21.0
+    k_bow.head.pitch = -8.0 * DEG
+    k_bow.leg_fl.x = 11.0
+    k_bow.leg_fl.z = 38.0
+    k_bow.leg_fr.x = -11.0
+    k_bow.leg_fr.z = 38.0
+    k_bow.leg_bl.x = 11.0
+    k_bow.leg_bl.z = -18.0
+    k_bow.leg_br.x = -11.0
+    k_bow.leg_br.z = -18.0
+    k_bow.ear_l.pitch = 13.0 * DEG
+    k_bow.ear_l.splay = 10.0 * DEG
+    k_bow.ear_r.pitch = 13.0 * DEG
+    k_bow.ear_r.splay = 10.0 * DEG
+    k_bow.tail.lift = 88.0 * DEG
+    k_bow.tail.curl_up = 55.0 * DEG
+    k_bow.eyes.open = 0.0
+
+    let k_bow_deep = k_bow.clone()
+    k_bow_deep.pelvis.y = 33.5
+    k_bow_deep.pelvis.z = -19.0
+    k_bow_deep.chest.y = 11.5
+    k_bow_deep.head.y = 25.0
+    k_bow_deep.head.pitch = -14.0 * DEG
+    k_bow_deep.leg_fl.z = 40.0
+    k_bow_deep.leg_fr.z = 40.0
+    k_bow_deep.tail.lift = 96.0 * DEG
+    k_bow_deep.tail.curl_up = 40.0 * DEG
+
+    let k_up = bq.clone()
+    k_up.pelvis.y = 27.0
+    k_up.chest.y = 31.0
+    k_up.chest.z = 15.0
+    k_up.head.y = 55.0
+    k_up.head.z = 24.0
+    k_up.head.pitch = -3.0 * DEG
+    k_up.eyes.open = 0.35
+
+    KeyframeSeq.build(
+        [
+            Keyframe { t: 0.0, pose: sleep0 },
+            Keyframe { t: 0.13, pose: k_peek },
+            Keyframe { t: 0.2, pose: k_peek2 },
+            Keyframe { t: 0.34, pose: k_rise },
+            Keyframe { t: 0.46, pose: k_bow },
+            Keyframe { t: 0.6, pose: k_bow_deep },
+            Keyframe { t: 0.74, pose: k_up },
+            Keyframe { t: 0.9, pose: bq.clone() },
+            Keyframe { t: 1.0, pose: bq },
+        ],
+        KeyframeLag { tail: 0.035, ear_l: 0.025, ear_r: 0.025, head: 0.0 }
+    )
+}
+
+priv fn build_paw_seq(base: Pose, wide: bool) -> KeyframeSeq {
+    let wind = base.clone()
+    if wide {
+        wind.root.yaw = 24.0 * DEG
+        wind.pelvis.x = 0.0
+        wind.pelvis.y = 21.0
+        wind.pelvis.z = -13.0
+        wind.chest.x = -4.0
+        wind.chest.y = 36.0
+        wind.chest.z = 7.0
+        wind.chest.roll = 10.0 * DEG
+        wind.head.x = -9.0
+        wind.head.y = 57.0
+        wind.head.z = 14.0
+        wind.head.yaw = 2.0 * DEG
+        wind.head.pitch = 2.0 * DEG
+        wind.head.roll = -16.0 * DEG
+        wind.leg_fl.x = 38.0
+        wind.leg_fl.y = 55.0
+        wind.leg_fl.z = 10.0
+        wind.leg_fl.curl = 0.1
+    } else {
+        wind.root.yaw = 0.0
+        wind.pelvis.x = 0.0
+        wind.pelvis.y = 21.0
+        wind.pelvis.z = -15.0
+        wind.chest.x = -4.0
+        wind.chest.y = 36.0
+        wind.chest.z = 2.0
+        wind.chest.roll = 10.0 * DEG
+        wind.head.x = -9.0
+        wind.head.y = 57.0
+        wind.head.z = 6.0
+        wind.head.yaw = 4.0 * DEG
+        wind.head.pitch = 2.0 * DEG
+        wind.head.roll = -14.0 * DEG
+        wind.leg_fl.x = 27.0
+        wind.leg_fl.y = 47.0
+        wind.leg_fl.z = 26.0
+        wind.leg_fl.curl = 0.15
+    }
+    wind.leg_fr.z = 16.0
+    wind.ear_l.pitch = 10.0 * DEG
+    wind.ear_r.pitch = 10.0 * DEG
+    wind.tail.side = -10.0 * DEG
+    wind.tail.curl_side = -24.0 * DEG
+
+    let slam = base.clone()
+    slam.pelvis.x = 0.0
+    slam.pelvis.y = 26.5
+    slam.pelvis.z = -12.0
+    slam.chest.x = 2.0
+    slam.chest.y = 20.5
+    slam.chest.z = 18.0
+    slam.chest.roll = 7.0 * DEG
+    slam.head.x = 0.0
+    slam.head.y = 39.0
+    slam.head.z = 25.0
+    slam.head.yaw = 6.0 * DEG
+    slam.head.pitch = 14.0 * DEG
+    slam.head.roll = 5.0 * DEG
+    slam.leg_fl.x = PAW_REACH_X
+    slam.leg_fl.y = 0.0
+    slam.leg_fl.z = PAW_REACH_Z
+    slam.leg_fl.curl = 0.0
+    slam.leg_fr.z = 16.0
+    slam.ear_l.pitch = 24.0 * DEG
+    slam.ear_l.splay = 6.0 * DEG
+    slam.ear_r.pitch = 24.0 * DEG
+    slam.ear_r.splay = 6.0 * DEG
+    slam.tail.lift = 60.0 * DEG
+    slam.tail.side = 4.0 * DEG
+    slam.tail.curl_side = 4.0 * DEG
+
+    let hold = slam.clone()
+    hold.chest.y = 19.8
+    hold.head.y = 38.0
+    hold.leg_fl.z = PAW_REACH_Z + 0.6
+
+    let recover = base.clone()
+    recover.chest.y = 28.0
+    recover.chest.z = 14.5
+    recover.head.y = 50.0
+    recover.head.z = 23.5
+    recover.head.pitch = 4.0 * DEG
+    recover.leg_fl.x = 9.0
+    recover.leg_fl.y = 7.0
+    recover.leg_fl.z = 25.0
+    recover.leg_fl.curl = 0.5
+
+    KeyframeSeq.build(
+        [
+            Keyframe { t: 0.0, pose: base.clone() },
+            Keyframe { t: 0.24, pose: wind },
+            Keyframe { t: PAW_HIT_TIME, pose: slam, hit: true },
+            Keyframe { t: 0.55, pose: hold },
+            Keyframe { t: 0.76, pose: recover },
+            Keyframe { t: 1.0, pose: base.clone() },
+        ],
+        KeyframeLag { tail: 0.07, ear_l: 0.03, ear_r: 0.03, head: 0.0 }
+    )
+}
+
+priv fn build_paw_both_seq() -> KeyframeSeq {
+    let bq = clip_idle(0.0)
+
+    let prep = bq.clone()
+    prep.pelvis.y = 22.0
+    prep.pelvis.z = -15.0
+    prep.chest.y = 25.0
+    prep.chest.z = 9.0
+    prep.head.x = 0.0
+    prep.head.y = 46.0
+    prep.head.z = 19.0
+    prep.head.pitch = 6.0 * DEG
+    prep.ear_l.pitch = 8.0 * DEG
+    prep.ear_r.pitch = 8.0 * DEG
+    prep.leg_fl = LegPose { x: 11.0, y: 4.0, z: 19.0, curl: 0.5 }
+    prep.leg_fr = LegPose { x: -11.0, y: 4.0, z: 19.0, curl: 0.5 }
+
+    let rear = bq.clone()
+    rear.pelvis.x = 0.0
+    rear.pelvis.y = 21.0
+    rear.pelvis.z = -13.0
+    rear.chest.x = 0.0
+    rear.chest.y = 43.0
+    rear.chest.z = 0.0
+    rear.head.x = 0.0
+    rear.head.y = 65.0
+    rear.head.z = 6.0
+    rear.head.yaw = 0.0
+    rear.head.pitch = -4.0 * DEG
+    rear.head.roll = 0.0
+    rear.ear_l.pitch = 10.0 * DEG
+    rear.ear_l.splay = 8.0 * DEG
+    rear.ear_r.pitch = 10.0 * DEG
+    rear.ear_r.splay = 8.0 * DEG
+    rear.tail.lift = 25.0 * DEG
+    rear.tail.curl_up = 50.0 * DEG
+    rear.tail.side = 0.0
+    rear.tail.curl_side = 0.0
+    rear.eyes.open = 1.12
+    rear.leg_fl = LegPose { x: 39.0, y: 58.0, z: 9.0, curl: 0.1 }
+    rear.leg_fr = LegPose { x: -39.0, y: 58.0, z: 9.0, curl: 0.1 }
+
+    let slam = bq.clone()
+    slam.pelvis.x = 0.0
+    slam.pelvis.y = 28.0
+    slam.pelvis.z = -11.0
+    slam.chest.x = 0.0
+    slam.chest.y = 19.5
+    slam.chest.z = 18.0
+    slam.head.x = 0.0
+    slam.head.y = 37.0
+    slam.head.z = 26.0
+    slam.head.yaw = 0.0
+    slam.head.pitch = 16.0 * DEG
+    slam.head.roll = 0.0
+    slam.ear_l.pitch = 28.0 * DEG
+    slam.ear_l.splay = 10.0 * DEG
+    slam.ear_r.pitch = 28.0 * DEG
+    slam.ear_r.splay = 10.0 * DEG
+    slam.tail.lift = 72.0 * DEG
+    slam.tail.side = 0.0
+    slam.tail.curl_side = 0.0
+    slam.leg_fl = LegPose { x: 7.5, y: 0.0, z: PAW_REACH_Z, curl: 0.0 }
+    slam.leg_fr = LegPose { x: -7.5, y: 0.0, z: PAW_REACH_Z, curl: 0.0 }
+
+    let hold = slam.clone()
+    hold.chest.y = 18.6
+    hold.head.y = 35.5
+
+    let recover = bq.clone()
+    recover.chest.y = 28.0
+    recover.chest.z = 14.5
+    recover.head.x = 0.0
+    recover.head.y = 50.0
+    recover.head.z = 23.5
+    recover.head.pitch = 4.0 * DEG
+    recover.leg_fl = LegPose { x: 9.5, y: 6.0, z: 25.0, curl: 0.5 }
+    recover.leg_fr = LegPose { x: -9.5, y: 6.0, z: 25.0, curl: 0.5 }
+
+    KeyframeSeq.build(
+        [
+            Keyframe { t: 0.0, pose: bq.clone() },
+            Keyframe { t: 0.07, pose: prep },
+            Keyframe { t: 0.27, pose: rear },
+            Keyframe { t: PAW_HIT_TIME, pose: slam, hit: true },
+            Keyframe { t: 0.56, pose: hold },
+            Keyframe { t: 0.78, pose: recover },
+            Keyframe { t: 1.0, pose: bq },
+        ],
+        KeyframeLag { tail: 0.07, ear_l: 0.03, ear_r: 0.03, head: 0.0 }
+    )
+}
+
+priv fn build_purr_seq() -> KeyframeSeq {
+    let bq = clip_idle(0.0)
+    let dip = bq.clone()
+    dip.chest.y = 27.0
+    dip.head.y = 49.0
+    dip.head.pitch = 6.0 * DEG
+    dip.pelvis.y = 26.0
+    dip.tail.lift = 60.0 * DEG
+
+    let proud = bq.clone()
+    proud.chest.y = 32.0
+    proud.chest.z = 14.0
+    proud.pelvis.y = 29.5
+    proud.head.y = 57.0
+    proud.head.z = 22.0
+    proud.head.pitch = -7.0 * DEG
+    proud.tail.lift = 90.0 * DEG
+    proud.tail.curl_up = 6.0 * DEG
+
+    let settle = bq.clone()
+    settle.chest.y = 28.5
+    settle.head.y = 51.0
+
+    KeyframeSeq.build(
+        [
+            Keyframe { t: 0.0, pose: bq.clone() },
+            Keyframe { t: 0.07, pose: dip },
+            Keyframe { t: 0.17, pose: proud.clone() },
+            Keyframe { t: 0.84, pose: proud },
+            Keyframe { t: 0.93, pose: settle },
+            Keyframe { t: 1.0, pose: bq },
+        ],
+        KeyframeLag { tail: 0.03, ear_l: 0.02, ear_r: 0.02, head: 0.0 }
+    )
+}
+
+priv fn wide_stance(base: Pose) -> Pose {
+    let p = base.clone()
+    p.leg_fl.x = 14.0
+    p.leg_fl.z = 19.0
+    p.leg_fr.x = -14.0
+    p.leg_fr.z = 19.0
+    p.leg_bl.x = 14.0
+    p.leg_bl.z = -19.0
+    p.leg_br.x = -14.0
+    p.leg_br.z = -19.0
+    p
+}
+
+priv fn build_spin_fall_seq() -> KeyframeSeq {
+    let bq = clip_idle(0.0)
+
+    let k_wind = bq.clone()
+    k_wind.root.yaw = -26.0 * DEG
+    k_wind.chest.y = 22.0
+    k_wind.pelvis.y = 21.0
+    k_wind.head.y = 42.0
+    k_wind.head.yaw = -14.0 * DEG
+    k_wind.tail.side = 20.0 * DEG
+    k_wind.tail.curl_side = 40.0 * DEG
+    k_wind.ear_l.pitch = 8.0 * DEG
+    k_wind.ear_r.pitch = 8.0 * DEG
+
+    let k_spin = wide_stance(bq)
+    k_spin.chest.y = 26.0
+    k_spin.pelvis.y = 24.0
+    k_spin.head.y = 48.0
+    k_spin.head.pitch = -2.0 * DEG
+    k_spin.ear_l.pitch = 8.0 * DEG
+    k_spin.ear_l.splay = 14.0 * DEG
+    k_spin.ear_r.pitch = 8.0 * DEG
+    k_spin.ear_r.splay = 14.0 * DEG
+    k_spin.tail.lift = 30.0 * DEG
+    k_spin.tail.curl_up = 10.0 * DEG
+    k_spin.tail.side = -25.0 * DEG
+    k_spin.tail.curl_side = -95.0 * DEG
+    k_spin.eyes.dizzy = 0.7
+
+    let k_wob_l = wide_stance(bq)
+    k_wob_l.root.roll = -10.0 * DEG
+    k_wob_l.chest.x = 6.0
+    k_wob_l.chest.y = 24.0
+    k_wob_l.pelvis.x = 3.0
+    k_wob_l.pelvis.y = 22.0
+    k_wob_l.head.x = 12.0
+    k_wob_l.head.y = 44.0
+    k_wob_l.head.roll = -18.0 * DEG
+    k_wob_l.head.pitch = 4.0 * DEG
+    k_wob_l.tail.lift = 45.0 * DEG
+    k_wob_l.tail.side = 25.0 * DEG
+    k_wob_l.tail.curl_side = 60.0 * DEG
+    k_wob_l.eyes.dizzy = 1.0
+    k_wob_l.leg_fr.y = 9.0
+    k_wob_l.leg_fr.x = -14.0
+    k_wob_l.leg_fr.z = 21.0
+    k_wob_l.leg_fr.curl = 0.3
+    k_wob_l.leg_br.y = 4.0
+
+    let k_wob_r = wide_stance(bq)
+    k_wob_r.root.roll = 13.0 * DEG
+    k_wob_r.root.yaw = -10.0 * DEG
+    k_wob_r.chest.x = -6.0
+    k_wob_r.chest.y = 25.0
+    k_wob_r.pelvis.x = -4.0
+    k_wob_r.pelvis.y = 22.0
+    k_wob_r.head.x = -14.0
+    k_wob_r.head.y = 45.0
+    k_wob_r.head.roll = 20.0 * DEG
+    k_wob_r.head.pitch = -6.0 * DEG
+    k_wob_r.tail.lift = 60.0 * DEG
+    k_wob_r.tail.side = -20.0 * DEG
+    k_wob_r.tail.curl_side = -50.0 * DEG
+    k_wob_r.eyes.dizzy = 1.0
+    k_wob_r.leg_fl.y = 17.0
+    k_wob_r.leg_fl.x = 18.0
+    k_wob_r.leg_fl.z = 22.0
+    k_wob_r.leg_fl.curl = 0.2
+    k_wob_r.leg_bl.y = 9.0
+    k_wob_r.leg_bl.x = 17.0
+
+    let k_fall = bq.clone()
+    k_fall.root.roll = 90.0 * DEG
+    k_fall.root.yaw = -30.0 * DEG
+    k_fall.root.x = 24.0
+    k_fall.root.z = 6.0
+    k_fall.root.y = 7.0
+    k_fall.chest.y = 25.0
+    k_fall.chest.z = 11.0
+    k_fall.pelvis.y = 25.0
+    k_fall.head.x = -2.0
+    k_fall.head.y = 38.0
+    k_fall.head.z = 27.0
+    k_fall.head.yaw = 8.0 * DEG
+    k_fall.head.pitch = 40.0 * DEG
+    k_fall.leg_fl = LegPose { x: 12.0, y: -6.0, z: 18.0, curl: 0.0 }
+    k_fall.leg_fr = LegPose { x: -6.0, y: -8.0, z: 23.0, curl: 0.0 }
+    k_fall.leg_bl = LegPose { x: 12.0, y: -6.0, z: -18.0, curl: 0.0 }
+    k_fall.leg_br = LegPose { x: -6.0, y: -8.0, z: -23.0, curl: 0.0 }
+    k_fall.tail.lift = 25.0 * DEG
+    k_fall.tail.side = -10.0 * DEG
+    k_fall.tail.curl_up = 25.0 * DEG
+    k_fall.tail.curl_side = 0.0
+    k_fall.eyes.dizzy = 1.0
+
+    let k_flat = k_fall.clone()
+    k_flat.root.roll = 150.0 * DEG
+    k_flat.root.yaw = -35.0 * DEG
+    k_flat.root.x = 12.0
+    k_flat.root.z = 9.0
+    k_flat.root.y = 9.0
+    k_flat.head.y = 34.0
+    k_flat.head.yaw = -25.0 * DEG
+    k_flat.head.pitch = 62.0 * DEG
+    k_flat.leg_fl = LegPose { x: 24.0, y: -13.0, z: 13.0, curl: 0.0 }
+    k_flat.leg_fr = LegPose { x: -24.0, y: -9.0, z: 12.0, curl: 0.0 }
+    k_flat.leg_bl = LegPose { x: 26.0, y: -8.0, z: -22.0, curl: 0.0 }
+    k_flat.leg_br = LegPose { x: -18.0, y: -13.0, z: -22.0, curl: 0.0 }
+    k_flat.tail.side = 0.0
+    k_flat.tail.curl_up = -20.0 * DEG
+    k_flat.tail.curl_side = -55.0 * DEG
+
+    let k_bounce = k_flat.clone()
+    k_bounce.root.roll = 162.0 * DEG
+    k_bounce.root.y = 13.0
+    k_bounce.head.pitch = 50.0 * DEG
+    k_bounce.leg_fl = LegPose { x: 28.0, y: -14.0, z: 18.0, curl: 0.0 }
+    k_bounce.leg_bl = LegPose { x: 30.0, y: -8.0, z: -28.0, curl: 0.0 }
+    k_bounce.leg_fr.x = -23.0
+    k_bounce.leg_fr.y = -10.0
+    k_bounce.leg_br.x = -21.0
+    k_bounce.leg_br.y = -14.0
+    k_bounce.tail.curl_up = 20.0 * DEG
+
+    let k_getup = bq.clone()
+    k_getup.root.roll = 34.0 * DEG
+    k_getup.root.yaw = -14.0 * DEG
+    k_getup.root.x = 8.0
+    k_getup.root.y = 3.0
+    k_getup.chest.y = 18.0
+    k_getup.pelvis.y = 17.0
+    k_getup.head.x = 5.0
+    k_getup.head.y = 37.0
+    k_getup.head.z = 21.0
+    k_getup.head.pitch = 14.0 * DEG
+    k_getup.head.roll = -16.0 * DEG
+    k_getup.eyes.dizzy = 0.5
+    k_getup.leg_fl.x = 15.0
+    k_getup.leg_fl.z = 20.0
+    k_getup.leg_fr.x = -6.0
+    k_getup.leg_fr.z = 17.0
+    k_getup.leg_bl.x = 14.0
+    k_getup.leg_br.x = -7.0
+
+    let k_stand = wide_stance(bq)
+    k_stand.chest.y = 25.0
+    k_stand.pelvis.y = 23.5
+    k_stand.head.y = 46.0
+    k_stand.head.pitch = 5.0 * DEG
+
+    KeyframeSeq.build(
+        [
+            Keyframe { t: 0.0, pose: bq.clone() },
+            Keyframe { t: 0.05, pose: k_wind },
+            Keyframe { t: 0.13, pose: k_spin.clone() },
+            Keyframe { t: 0.34, pose: k_spin },
+            Keyframe { t: 0.43, pose: k_wob_l },
+            Keyframe { t: 0.51, pose: k_wob_r },
+            Keyframe { t: 0.57, pose: k_fall, hit: true },
+            Keyframe { t: 0.61, pose: k_bounce },
+            Keyframe { t: 0.65, pose: k_flat.clone() },
+            Keyframe { t: 0.82, pose: k_flat },
+            Keyframe { t: 0.885, pose: k_getup },
+            Keyframe { t: 0.925, pose: k_stand },
+            Keyframe { t: 1.0, pose: bq },
+        ],
+        KeyframeLag { tail: 0.02, ear_l: 0.012, ear_r: 0.012, head: 0.0 }
+    )
+}
+
+priv fn build_spin_yaw_lut() -> Vec<f64> {
+    let q: Vec<f64> = Vec.with_capacity(201)
+    q.push(0.0)
+    for s in 0u64..200 {
+        let u = (s.to_f64() + 0.5) / 200.0
+        let v = std.f64.min(1.0, u / 0.14) * std.f64.pow(1.0 - u, 0.75)
+        q.push(q[s] + v)
+    }
+    q
+}
+
+pub fn ClipBank.new() -> ClipBank {
+    let bq = clip_idle(0.0)
+    let mq = bq.mirror()
+    ClipBank {
+        lie_down_seq: build_lie_down_seq()
+        wake_seq: build_wake_seq()
+        paw_left_wide: build_paw_seq(bq.clone(), true)
+        paw_left_narrow: build_paw_seq(bq, false)
+        paw_right_wide: build_paw_seq(mq.clone(), true)
+        paw_right_narrow: build_paw_seq(mq, false)
+        paw_both_seq: build_paw_both_seq()
+        purr_seq: build_purr_seq()
+        spin_fall_seq: build_spin_fall_seq()
+        spin_yaw_lut: build_spin_yaw_lut()
+    }
+}
+
+priv fn add_pivot_steps(mut p: Pose, yaw: f64, step_arc: f64, duty: f64, lift: f64, weight: f64) {
+    // Phases: legFL=0, legBR=0.04, legFR=0.5, legBL=0.54
+    p.leg_fl = pivot_leg(p.leg_fl, yaw, step_arc, duty, lift, weight, 0.0)
+    p.leg_br = pivot_leg(p.leg_br, yaw, step_arc, duty, lift, weight, 0.04)
+    p.leg_fr = pivot_leg(p.leg_fr, yaw, step_arc, duty, lift, weight, 0.5)
+    p.leg_bl = pivot_leg(p.leg_bl, yaw, step_arc, duty, lift, weight, 0.54)
+}
+
+priv fn pivot_leg(leg: LegPose, yaw: f64, step_arc: f64, duty: f64, lift: f64, weight: f64, offset: f64) -> LegPose {
+    let m = frac(yaw / step_arc - offset)
+    let f_ang: f64 = 0.0
+    let l: f64 = 0.0
+    let curl_add: f64 = 0.0
+    if m < duty {
+        f_ang = step_arc * (duty * 0.5 - m)
+    } else {
+        let aa = (m - duty) / (1.0 - duty)
+        f_ang = step_arc * duty * (smoothstep(0.0, 1.0, aa) - 0.5)
+        l = std.f64.sin(std.f64.PI * aa)
+        curl_add = l * l
+    }
+    let ang = f_ang * weight
+    let c = std.f64.cos(ang)
+    let s = std.f64.sin(ang)
+    LegPose {
+        x: leg.x * c + leg.z * s
+        y: leg.y + lift * weight * l
+        z: leg.z * c - leg.x * s
+        curl: std.f64.max(leg.curl, 0.9 * weight * curl_add)
+    }
+}
+
+priv fn rotate_leg_inv(leg: LegPose, cos_y: f64, sin_y: f64) -> LegPose {
+    LegPose {
+        x: leg.x * cos_y - leg.z * sin_y
+        y: leg.y
+        z: leg.z * cos_y + leg.x * sin_y
+        curl: leg.curl
+    }
+}
+
+priv fn paw_side_blend(yaw: f64, sign: f64) -> f64 {
+    std.f64.max(smoothstep(-0.6, 0.6, -sign * std.f64.sin(yaw)), smoothstep(-0.1, 0.6, -std.f64.cos(yaw)))
+}
+
+priv fn eval_paw_one(bank: ClipBank, a: f64, yaw: f64, sign: f64) -> Pose {
+    let blend = paw_side_blend(yaw, sign)
+    let s = if sign > 0.0 {
+        Pose.lerp(bank.paw_left_narrow.eval(a), bank.paw_left_wide.eval(a), blend)
+    } else {
+        Pose.lerp(bank.paw_right_narrow.eval(a), bank.paw_right_wide.eval(a), blend)
+    }
+    let co = std.f64.cos(s.root.yaw)
+    let si = std.f64.sin(s.root.yaw)
+    s.leg_fr = rotate_leg_inv(s.leg_fr, co, si)
+    s.leg_bl = rotate_leg_inv(s.leg_bl, co, si)
+    s.leg_br = rotate_leg_inv(s.leg_br, co, si)
+    s.fx.impact_l = if a < PAW_HIT_TIME { 0.0 } else { std.f64.pow(clamp_f64(1.0 - (a - PAW_HIT_TIME) / 0.36, 0.0, 1.0), 1.4) }
+    if a >= PAW_HIT_TIME {
+        s.fx.phase = if a < 1.0 { clamp_f64((a - PAW_HIT_TIME) / 0.36, 0.0, 1.0) } else { 0.0 }
+    }
+    if sign > 0.0 { s } else { s.mirror() }
+}
+
+pub fn meow_at(a: f64) -> f64 {
+    smoothstep(0.03, MEOW_UP, a) * (1.0 - smoothstep(MEOW_DOWN, MEOW_END, a)) - 0.16 * bump(a, 0.03, 0.05)
+}
+
+pub fn apply_scream(mut p: Pose, amount: f64, loud: f64, clock: f64) {
+    let o = amount * (0.6 + 0.4 * loud)
+    let i = clamp_f64(amount, 0.0, 1.0)
+    let n = std.f64.max(0.0, amount) * loud
+    p.pelvis.y += -1.5 * o
+    p.chest.y += 3.0 * o
+    p.chest.z += 1.5 * o
+    p.head.y += 6.0 * o
+    p.head.z += 3.0 * o
+    p.head.pitch += -19.0 * DEG * o
+    p.ear_l.pitch += 20.0 * DEG * o
+    p.ear_l.splay += 16.0 * DEG * o
+    p.ear_r.pitch += 20.0 * DEG * o
+    p.ear_r.splay += 16.0 * DEG * o
+    p.tail.lift += 16.0 * DEG * o
+    p.tail.curl_up += -22.0 * DEG * o
+    p.mouth_open = std.f64.max(p.mouth_open, i * (0.62 + 0.38 * loud) * (1.0 + 0.07 * std.f64.sin(clock * 41.0)))
+    p.head.x += 0.5 * n * std.f64.sin(clock * 67.0)
+    p.head.roll += 1.6 * DEG * n * std.f64.sin(clock * 53.0)
+    p.eyes.happy = std.f64.max(p.eyes.happy, smoothstep(0.3, 0.7, amount))
+    p.fx.meow = std.f64.max(p.fx.meow, i)
+    p.fx.loud = loud
+    p.fx.boil = (std.f64.floor(clock * 7.0).to_i64() % 3).to_f64()
+}
+
+pub fn clip_stretch_at(a: f64, height: f64) -> Pose {
+    let q = clamp_f64(height / 34.0, 0.0, 1.0)
+    let s = 0.5 - 0.5 * cos_turn(2.0 * a)
+    let o = 0.5 - 0.5 * cos_turn(a)
+    let p = clip_idle(0.0)
+    p.pelvis.x = 0.0
+    p.pelvis.y = 32.0 - 2.0 * q
+    p.pelvis.z = -20.0 - 1.5 * o
+    p.chest.x = 0.0
+    p.chest.y = 15.5 + 8.0 * q + 0.6 * s
+    p.chest.z = 11.0 - o
+    p.head.x = 0.0
+    p.head.y = 32.0 + 27.0 * q + 0.8 * s
+    p.head.z = 21.0 - 9.0 * q - o
+    p.head.yaw = 0.0
+    p.head.roll = 3.0 * DEG * sin_turn(a)
+    p.head.pitch = (4.0 - 2.0 * q) * DEG
+    p.ear_l.pitch = 14.0 * DEG
+    p.ear_l.splay = 8.0 * DEG
+    p.ear_r.pitch = 14.0 * DEG
+    p.ear_r.splay = 8.0 * DEG
+    p.tail.lift = 74.0 * DEG
+    p.tail.curl_up = 34.0 * DEG
+    p.tail.side = 12.0 * DEG * sin_turn(a)
+    p.tail.curl_side = 34.0 * DEG * sin_turn(a - 0.14)
+    p.leg_fl = LegPose { x: 6.5 - q, y: height, z: PAW_REACH_Z, curl: 0.0 }
+    p.leg_fr = LegPose { x: -(6.5 - q), y: height, z: PAW_REACH_Z, curl: 0.0 }
+    p.leg_bl.z = -22.0
+    p.leg_br.z = -22.0
+    p.eyes.open = 1.0 - bump(a, 0.5, 0.05)
+    p
+}
+
+pub fn clip_roll(a: f64) -> Pose {
+    let t = Pose.rest()
+    t.root.pivot_y = 22.0
+    t.pelvis.y = 18.0
+    t.pelvis.z = -10.0
+    t.chest.y = 26.0
+    t.chest.z = 0.0
+    t.head.y = 21.0
+    t.head.z = 14.0
+    t.head.pitch = 32.0 * DEG
+    t.leg_fl = LegPose { x: 7.0, y: 3.0, z: 6.0, curl: 1.0 }
+    t.leg_fr = LegPose { x: -7.0, y: 3.0, z: 6.0, curl: 1.0 }
+    t.leg_bl = LegPose { x: 9.0, y: 2.0, z: -2.0, curl: 1.0 }
+    t.leg_br = LegPose { x: -9.0, y: 2.0, z: -2.0, curl: 1.0 }
+    t.tail.lift = -115.0 * DEG
+    t.tail.curl_up = -120.0 * DEG
+    t.tail.ground = 0.0
+
+    let q = std.f64.TAU * a
+    t.root.pitch = q
+    let s = std.f64.pow(0.5 + 0.5 * std.f64.cos(q - 130.0 * DEG), 1.5)
+    let ep = (10.0 + 85.0 * s) * DEG
+    t.ear_l.pitch = ep
+    t.ear_r.pitch = ep
+    t.root.y = 2.0 * s
+    t.shadow.scale = 1.0 - 0.06 * s
+    t
+}
+
+pub fn ClipBank.eval(bank: ClipBank, id: ClipId, a: f64, yaw: f64) -> Pose {
+    match id {
+        .Idle => clip_idle(a)
+        .Walk => clip_walk(a)
+        .Run => clip_run(a)
+        .Sit => clip_sit(a)
+        .Loading => clip_loading(a)
+        .LieDown => {
+            let t = bank.lie_down_seq.eval(a)
+            t.eyes.open *= 1.0 - bump(a, 0.33, 0.045)
+            t.leg_bl.y += 3.5 * bump(a, 0.12, 0.07)
+            t.leg_br.y += 3.5 * bump(a, 0.19, 0.07)
+            t.leg_fl.y += 3.0 * bump(a, 0.43, 0.05)
+            t.leg_fr.y += 3.0 * bump(a, 0.5, 0.05)
+            t.fx.zzz = smoothstep(0.92, 1.0, a)
+            t.fx.phase = 0.0
+            t
+        }
+        .Sleep => clip_sleep(a)
+        .Wake => {
+            let t = bank.wake_seq.eval(a)
+            t.fx.zzz = 1.0 - smoothstep(0.0, 0.09, a)
+            t.fx.phase = 0.0
+            t.leg_fl.y += 4.0 * bump(a, 0.27, 0.05) + 3.0 * bump(a, 0.4, 0.05) + 5.0 * bump(a, 0.66, 0.05)
+            t.leg_fr.y += 4.0 * bump(a, 0.31, 0.05) + 3.0 * bump(a, 0.43, 0.05) + 5.0 * bump(a, 0.7, 0.05)
+            let quiver = window_pulse(a, 0.44, 0.62, 0.05) * std.f64.sin(a * 230.0)
+            t.tail.curl_side += 8.0 * DEG * quiver
+            add_head_shake(mut t, a, 0.76, 0.93, 3.5)
+            t.eyes.open *= 1.0 - bump(a, 0.17, 0.03)
+            t
+        }
+        .PawLeft => eval_paw_one(bank, a, yaw, 1.0)
+        .PawRight => eval_paw_one(bank, a, yaw, -1.0)
+        .PawBoth => {
+            let q = bank.paw_both_seq.eval(a)
+            let s = -38.0 * DEG * std.f64.sin(yaw) * smoothstep(0.04, 0.24, a) * (1.0 - smoothstep(0.28, PAW_HIT_TIME, a))
+            q.root.yaw += s
+            let cs = std.f64.cos(s)
+            let ss = std.f64.sin(s)
+            q.leg_bl = rotate_leg_inv(q.leg_bl, cs, ss)
+            q.leg_br = rotate_leg_inv(q.leg_br, cs, ss)
+            let imp = if a < PAW_HIT_TIME { 0.0 } else { std.f64.pow(clamp_f64(1.0 - (a - PAW_HIT_TIME) / 0.36, 0.0, 1.0), 1.4) }
+            q.fx.impact_l = imp
+            q.fx.impact_r = imp
+            if a >= PAW_HIT_TIME {
+                q.fx.phase = if a < 1.0 { clamp_f64((a - PAW_HIT_TIME) / 0.36, 0.0, 1.0) } else { 0.0 }
+            }
+            q
+        }
+        .Purr360 => {
+            let t = bank.purr_seq.eval(a)
+            let q = window_pulse(a, 0.07, 0.95, 0.1)
+            let s = clamp_f64((a - 0.09) / 0.8, 0.0, 1.0)
+            let o = 0.16
+            let turn_raw = if s < o {
+                s * s / (2.0 * o)
+            } else if s > 1.0 - o {
+                1.0 - o - (1.0 - s) * (1.0 - s) / (2.0 * o)
+            } else {
+                s - o * 0.5
+            }
+            t.root.yaw = if a >= 0.89 { std.f64.TAU } else { std.f64.TAU * turn_raw / (1.0 - o) }
+            let n = 6.0
+            let g = t.root.yaw / std.f64.TAU * n
+            add_pivot_steps(mut t, t.root.yaw, std.f64.TAU / n, 0.56, 12.0, window_pulse(a, 0.08, 0.92, 0.07))
+            let m = 0.5 - 0.5 * cos_turn(2.0 * g - 0.05)
+            t.chest.y += 1.9 * q * m
+            t.pelvis.y += 1.6 * q * (0.5 - 0.5 * cos_turn(2.0 * g - 0.12))
+            t.head.y += 2.0 * q * (0.5 - 0.5 * cos_turn(2.0 * g - 0.16))
+            t.head.roll += 7.0 * DEG * q * sin_turn(g - 0.1)
+            t.head.yaw += 14.0 * DEG * q
+            t.chest.roll += 4.0 * DEG * q * sin_turn(g)
+            t.pelvis.roll -= 4.0 * DEG * q * sin_turn(g)
+            t.tail.wave += 0.1 * q
+            t.tail.phase = -std.f64.TAU * 9.0 * a
+            t.tail.curl_side += 9.0 * DEG * q * std.f64.sin(std.f64.TAU * 17.0 * a) - 10.0 * DEG * q * window_pulse(a, 0.1, 0.9, 0.15)
+            t.eyes.happy = smoothstep(0.09, 0.14, a) * (1.0 - smoothstep(0.9, 0.95, a))
+            t.fx.purr = q
+            t.fx.hearts = window_pulse(a, 0.16, 0.97, 0.1)
+            t.fx.phase = if a < 1.0 { frac(a * 2.0) } else { 0.0 }
+            t
+        }
+        .SpinFall => {
+            let t = bank.spin_fall_seq.eval(a)
+            // Apply wV (convert root x/z offset into body-local coordinates under roll).
+            let rx = t.root.x
+            let rz = t.root.z
+            let cr = std.f64.cos(t.root.roll)
+            let sr = std.f64.sin(t.root.roll)
+            t.root.x = 0.0
+            t.root.z = 0.0
+            let dx = rx * cr
+            let dy = -rx * sr
+            t.pelvis.x += dx
+            t.pelvis.y += dy
+            t.pelvis.z += rz
+            t.chest.x += dx
+            t.chest.y += dy
+            t.chest.z += rz
+            t.head.x += dx
+            t.head.y += dy
+            t.head.z += rz
+            t.leg_fl.x += dx
+            t.leg_fl.y += dy
+            t.leg_fl.z += rz
+            t.leg_fr.x += dx
+            t.leg_fr.y += dy
+            t.leg_fr.z += rz
+            t.leg_bl.x += dx
+            t.leg_bl.y += dy
+            t.leg_bl.z += rz
+            t.leg_br.x += dx
+            t.leg_br.y += dy
+            t.leg_br.z += rz
+
+            let q = clamp_f64((a - 0.05) / 0.35, 0.0, 1.0)
+            let lut_pos = q * 200.0
+            let lut_i = std.f64.floor(lut_pos).to_u64()
+            let idx = if lut_i > 199 { 199u64 } else { lut_i }
+            let s = 3.0 * std.f64.TAU * mix(bank.spin_yaw_lut[idx], bank.spin_yaw_lut[idx + 1], lut_pos - idx.to_f64()) / bank.spin_yaw_lut[200]
+            let o = window_pulse(a, 0.07, 0.43, 0.05)
+            t.root.yaw += s
+            add_pivot_steps(mut t, s, std.f64.TAU * 0.42, 0.5, 12.0, o)
+            t.root.x += 3.5 * o * sin_turn(s / std.f64.TAU)
+            t.root.z += 3.5 * o * cos_turn(s / std.f64.TAU)
+            t.root.roll += 6.0 * DEG * o * sin_turn(q * 3.0)
+            t.head.roll += 9.0 * DEG * o * sin_turn(q * 3.0 - 0.12)
+            let paddle = window_pulse(a, 0.64, 0.85, 0.05)
+            let n = (a - 0.64) / 0.115
+            t.leg_fl.z += 3.5 * paddle * sin_turn(n)
+            t.leg_bl.z += 3.0 * paddle * sin_turn(n - 0.3)
+            t.leg_fr.z += 2.0 * paddle * sin_turn(n - 0.5)
+            t.leg_br.y += 2.0 * paddle * sin_turn(n - 0.2)
+            t.head.roll += 7.0 * DEG * paddle * sin_turn(n * 0.5)
+            t.tail.curl_up += 40.0 * DEG * bump(a, 0.745, 0.05)
+            t.eyes.dizzy = smoothstep(0.12, 0.2, a) * (1.0 - smoothstep(0.885, 0.9, a))
+            add_head_shake(mut t, a, 0.885, 0.985, 3.0)
+            t.eyes.phase = if a < 0.92 { 3.0 * a * std.f64.TAU } else { 0.0 }
+            t.fx.stars = smoothstep(0.52, 0.6, a) * (1.0 - smoothstep(0.85, 0.9, a))
+            t.fx.phase = if a < 0.95 { frac(a * 3.0) } else { 0.0 }
+            t
+        }
+        .Stretch => clip_stretch_at(a, 0.0)
+        .Meow => {
+            let t = clip_idle(0.0)
+            apply_scream(mut t, meow_at(a), 1.0, a * 1.1)
+            t
+        }
+        .Roll => clip_roll(a)
+    }
+}
