@@ -1,4 +1,4 @@
-<p align="center"><img src="Assets/AppIcon.png" width="136" alt="KittyLaserCursor Logo - 黑猫扑向红色激光点"></p>
+<p align="center"><img src="Assets/AppIcon.png" width="136" alt="KittyLaserCursor Logo - 极简扁平猫头与红激光点"></p>
 <h1 align="center">KittyLaserCursor（Blood 实时 3D 矢量引擎 · Windows x64 / ARM64）</h1>
 
 > **隐私声明**
