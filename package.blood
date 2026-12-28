@@ -28,6 +28,7 @@ Package {
         macos: Link {
             c_sources: ["platform/macos_bridge.mm"]
             c_flags: ["-std=c++17", "-O2"]
+            libs: ["c++"]
             frameworks: ["Cocoa", "QuartzCore", "CoreGraphics", "CoreFoundation", "ApplicationServices"]
         }
     }
