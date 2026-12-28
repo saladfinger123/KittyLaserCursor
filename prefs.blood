@@ -8,6 +8,7 @@ pub enum Coat {
     Ragdoll
     Silver
     Golden
+    Siamese
 }
 
 @derive(Copy, Eq, Show)
@@ -72,6 +73,7 @@ pub fn Coat.as_str(c: Coat) -> str {
         .Ragdoll => "ragdoll"
         .Silver => "silver"
         .Golden => "golden"
+        .Siamese => "siamese"
     }
 }
 
@@ -88,6 +90,8 @@ pub fn Coat.from_str(s: str) -> Option<Coat> {
         .Some(.Silver)
     } else if s == "golden" {
         .Some(.Golden)
+    } else if s == "siamese" {
+        .Some(.Siamese)
     } else {
         .None
     }
@@ -101,6 +105,7 @@ pub fn Coat.id(c: Coat) -> i32 {
         .Ragdoll => 3
         .Silver => 4
         .Golden => 5
+        .Siamese => 6
     }
 }
 

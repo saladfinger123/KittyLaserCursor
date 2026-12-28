@@ -30,6 +30,7 @@ pub const MENU_COAT_CALICO: i32 = 201
 pub const MENU_COAT_RAGDOLL: i32 = 202
 pub const MENU_COAT_SILVER: i32 = 203
 pub const MENU_COAT_GOLDEN: i32 = 204
+pub const MENU_COAT_SIAMESE: i32 = 205
 pub const MENU_OPACITY_100: i32 = 300
 pub const MENU_OPACITY_85: i32 = 301
 pub const MENU_OPACITY_70: i32 = 302

@@ -8,6 +8,8 @@ const PART_EAR_R: i32 = 8
 
 const MAX_ELLIPSOIDS: u64 = 220
 const SUP_N: u64 = 48
+/// `ChainRange.rim` of fur locks: silhouette only, no rim line and no share of the soft floor shadow.
+const RIM_TUFT: i32 = -1
 const SDF_MARGIN: f64 = 7.0
 const SDF_INF: f64 = 30.0
 const INV_SQRT2: f64 = 0.707_106_781_186_547_6
@@ -175,6 +177,7 @@ priv struct Skeleton {
     leg_br: SolvedLeg
     tail: [Vec3; 13]
     chest_at: u64
+    shape: BodyShape
 }
 
 priv fn head_pt(sk: Skeleton, x: f64, y: f64, z: f64) -> Vec3 {
@@ -185,8 +188,60 @@ priv fn head_pt(sk: Skeleton, x: f64, y: f64, z: f64) -> Vec3 {
     )
 }
 
-priv fn tail_radius(idx_f: f64) -> f64 {
-    mix(TAIL_R0, TAIL_R1, std.f64.pow(idx_f / TAIL_N.to_f64(), 0.9))
+/// Breed silhouette multipliers. The defaults leave the shared shorthair body unchanged.
+priv struct BodyShape {
+    torso: f64 = 1.0
+    neck: f64 = 1.0
+    leg_front: f64 = 1.0
+    leg_hind: f64 = 1.0
+    head_w: f64 = 1.0
+    head_h: f64 = 1.0
+    ear_w: f64 = 1.0
+    ear_h: f64 = 1.0
+    ear_out: f64 = 0.0
+    tail_w: f64 = 1.0
+    tail_len: f64 = TAIL_LEN
+    plume: f64 = 0.0
+    longhair: bool = false
+}
+
+priv fn body_shape(coat: Coat) -> BodyShape {
+    match coat {
+        .Ragdoll => BodyShape {
+            torso: 1.1
+            neck: 1.12
+            leg_front: 1.08
+            leg_hind: 1.12
+            ear_w: 1.0
+            ear_h: 0.9
+            tail_w: 1.15
+            tail_len: 50.0
+            plume: 6.0
+            longhair: true
+        }
+        .Siamese => BodyShape {
+            torso: 0.86
+            neck: 0.84
+            leg_front: 0.86
+            leg_hind: 0.88
+            head_w: 0.91
+            head_h: 0.97
+            ear_w: 1.06
+            ear_h: 1.08
+            ear_out: 1.5
+            tail_w: 0.78
+            tail_len: 55.0
+        }
+        .Black | .Orange | .Calico | .Silver | .Golden => BodyShape {}
+    }
+}
+
+/// Tail radius at joint `idx_f`; `plume` swells the outer half into a longhair brush.
+priv fn tail_radius(shape: BodyShape, idx_f: f64) -> f64 {
+    let u = idx_f / TAIL_N.to_f64()
+    let r = mix(TAIL_R0, TAIL_R1, std.f64.pow(u, 0.9)) * shape.tail_w
+    if shape.plume <= 0.0 { return r }
+    r + shape.plume * std.f64.sin(std.f64.PI * std.f64.pow(clamp_f64(u, 0.0, 1.0), 1.25) * 0.93)
 }
 
 priv fn ear_shape_curve(e: f64, r: f64, v: f64) -> f64 {
@@ -205,7 +260,7 @@ priv struct EarSlice {
     b: f64
 }
 
-priv fn ear_slice(side: f64, ear: EarPose, v: f64) -> EarSlice {
+priv fn ear_slice(shape: BodyShape, side: f64, ear: EarPose, v: f64) -> EarSlice {
     let o = 1.0 + ear_shape_curve(v, 10.4, 1.9)
     let i = 1.0 + ear_shape_curve(v, 12.5, 1.6)
     let th = 1.0 + ear_shape_curve(v, 9.5, 1.5)
@@ -215,8 +270,9 @@ priv fn ear_slice(side: f64, ear: EarPose, v: f64) -> EarSlice {
     let pz = EAR_TIP_Z + 0.06 * v
     let y = -ear.pitch * bend
     let p = -ear.splay * bend
-    let dx = px - 15.0
-    let dy = py - 13.0
+    let lift = smoothstep(-34.0, 0.0, -v)
+    let dx = px - 15.0 + shape.ear_out * lift
+    let dy = (py - 13.0) * shape.ear_h
     let dz = pz + 2.0
     let cy = std.f64.cos(y)
     let sy = std.f64.sin(y)
@@ -232,7 +288,7 @@ priv fn ear_slice(side: f64, ear: EarPose, v: f64) -> EarSlice {
         x: side * (15.0 + dx)
         y: 13.0 + dy
         z: -2.0 + dz
-        hw: (o + i) * 0.5
+        hw: (o + i) * 0.5 * shape.ear_w
         th: th
         a: y
         b: side * p
@@ -337,7 +393,10 @@ priv fn rot_euler_xyz(x: f64, y: f64, z: f64, cy: f64, sy: f64, cp: f64, sp: f64
     v3(av * cy + dv * sy, fv, -av * sy + dv * cy)
 }
 
-priv fn solve_skeleton(p: Pose) -> Skeleton {
+/// Skeleton of the shared shorthair body.
+priv fn solve_skeleton(p: Pose) -> Skeleton { solve_breed_skeleton(p, BodyShape {}) }
+
+priv fn solve_breed_skeleton(p: Pose, shape: BodyShape) -> Skeleton {
     let xf = make_root_xform(p.root)
     let a = v3(p.pelvis.x, p.pelvis.y, p.pelvis.z)
     let e = v3(p.chest.x, p.chest.y, p.chest.z)
@@ -362,8 +421,8 @@ priv fn solve_skeleton(p: Pose) -> Skeleton {
     let sp = std.f64.sin(p.head.pitch)
     let cr = std.f64.cos(p.head.roll)
     let sr = std.f64.sin(p.head.roll)
-    let hx = xf_vec(xf, rot_euler_xyz(HEAD_SCALE, 0.0, 0.0, cy, sy, cp, sp, cr, sr))
-    let hy = xf_vec(xf, rot_euler_xyz(0.0, HEAD_SCALE, 0.0, cy, sy, cp, sp, cr, sr))
+    let hx = xf_vec(xf, rot_euler_xyz(HEAD_SCALE * shape.head_w, 0.0, 0.0, cy, sy, cp, sp, cr, sr))
+    let hy = xf_vec(xf, rot_euler_xyz(0.0, HEAD_SCALE * shape.head_h, 0.0, cy, sy, cp, sp, cr, sr))
     let hz = xf_vec(xf, rot_euler_xyz(0.0, 0.0, HEAD_SCALE, cy, sy, cp, sp, cr, sr))
     let head_pos = xf_pt(xf, v3_lerp(e, v3(p.head.x, p.head.y, p.head.z), HEAD_PULL))
     let skull_clear = std.f64.sqrt(hx.y * SKULL_X * hx.y * SKULL_X + hy.y * SKULL_Y * hy.y * SKULL_Y + hz.y * SKULL_Z * hz.y * SKULL_Z)
@@ -375,7 +434,7 @@ priv fn solve_skeleton(p: Pose) -> Skeleton {
     let leg_br = solve_one_leg(xf, a, e, w_ax, c_ax, up, p.chest.roll, p.pelvis.roll, -1.0, false, p.leg_br)
 
     // 12-segment ground-aware tail chain.
-    let seg_len = TAIL_LEN / TAIL_N.to_f64()
+    let seg_len = shape.tail_len / TAIL_N.to_f64()
     let ta = p.tail
     let s_dir = v3(-w_ax.x * std.f64.cos(ta.lift), std.f64.sin(ta.lift), -w_ax.z * std.f64.cos(ta.lift))
     let q_up = v3(w_ax.x * std.f64.sin(ta.lift), std.f64.cos(ta.lift), w_ax.z * std.f64.sin(ta.lift))
@@ -389,7 +448,7 @@ priv fn solve_skeleton(p: Pose) -> Skeleton {
     let t0 = xf_pt(xf, root_t)
     let ground_w = clamp_f64(ta.ground, 0.0, 1.0)
     if ground_w > 0.0 {
-        t0.y = std.f64.max(t0.y, mix(t0.y, p.root.y + tail_radius(0.0), ground_w))
+        t0.y = std.f64.max(t0.y, mix(t0.y, p.root.y + tail_radius(shape, 0.0), ground_w))
     }
     tail_pts[0] = t0
 
@@ -414,7 +473,7 @@ priv fn solve_skeleton(p: Pose) -> Skeleton {
 
         let prev_pt = tail_pts[idx - 1]
         let cur_pt = v3_add(prev_pt, s_dir, seg_len)
-        let min_y = p.root.y + tail_radius(idx.to_f64())
+        let min_y = p.root.y + tail_radius(shape, idx.to_f64())
         if ground_w > 0.0 && cur_pt.y < min_y {
             let orig_pt = cur_pt
             let orig_q = q_up
@@ -447,8 +506,8 @@ priv fn solve_skeleton(p: Pose) -> Skeleton {
     }
 
     let neck_local = v3_add(e, spine_dir, 6.0)
-    let el0 = ear_slice(1.0, p.ear_l, 0.0)
-    let er0 = ear_slice(-1.0, p.ear_r, 0.0)
+    let el0 = ear_slice(shape, 1.0, p.ear_l, 0.0)
+    let er0 = ear_slice(shape, -1.0, p.ear_r, 0.0)
     let ear_l_tip = v3(
         head_pos.x + hx.x * el0.x + hy.x * el0.y + hz.x * el0.z,
         head_pos.y + hx.y * el0.x + hy.y * el0.y + hz.y * el0.z,
@@ -481,6 +540,7 @@ priv fn solve_skeleton(p: Pose) -> Skeleton {
         leg_br: move leg_br
         tail: tail_pts
         chest_at: 0
+        shape: shape.clone()
     }
 }
 
@@ -767,6 +827,7 @@ priv fn build_ellipsoids(mut rg: RigRenderer, mut sk: Skeleton, p: Pose, hi: boo
     rg.count = 0
     rg.chains.clear()
     let xf = sk.xf.clone()
+    let shape = sk.shape.clone()
     let up = sk.up
     let floor_y = p.root.y
     let tx = xf_vec(xf, v3(1.0, 0.0, 0.0))
@@ -782,10 +843,10 @@ priv fn build_ellipsoids(mut rg: RigRenderer, mut sk: Skeleton, p: Pose, hi: boo
     // Body + neck
     let y0 = rg.count
     let n_scale = clamp_f64(std.f64.pow(28.0 / std.f64.max(sk.sl, 8.0), 0.25), 0.93, 1.13)
-    let r_pelvis = mix(14.8, 19.0, up) * n_scale
-    let r_mid = mix(14.4, 19.0, up) * n_scale
-    let r_chest = mix(14.6, 16.4, up) * n_scale
-    let r_neck = mix(10.6, 12.6, up)
+    let r_pelvis = mix(14.8, 19.0, up) * n_scale * shape.torso
+    let r_mid = mix(14.4, 19.0, up) * n_scale * shape.torso
+    let r_chest = mix(14.6, 16.4, up) * n_scale * shape.torso
+    let r_neck = mix(10.6, 12.6, up) * shape.neck
     let c_steps: u64 = if hi { 10 } else { 5 }
     let g_steps: u64 = if hi { 8 } else { 3 }
     for i in 0..=c_steps {
@@ -815,11 +876,12 @@ priv fn build_ellipsoids(mut rg: RigRenderer, mut sk: Skeleton, p: Pose, hi: boo
         )
         let q0 = if lg.front { 7.4 } else { mix(8.6, 12.0, up) }
         let q1 = if lg.front { 6.4 } else { mix(7.2, 9.5, up) }
+        let fluff = if lg.front { shape.leg_front } else { shape.leg_hind }
         let q2 = 5.1
         for k in 0..=l_steps {
             let t = k.to_f64() / l_steps.to_f64()
             let r = (1.0 - t) * (1.0 - t) * q0 + 2.0 * t * (1.0 - t) * q1 + t * t * q2
-            add_iso_sphere(mut rg, 1 + li.to_i32(), v3_bez(oa, sa, lg.paw, t), r, true, floor_y, p00, p01, p02, p11, p12, p22)
+            add_iso_sphere(mut rg, 1 + li.to_i32(), v3_bez(oa, sa, lg.paw, t), r * fluff, true, floor_y, p00, p01, p02, p11, p12, p22)
         }
         let av = xf_vec(xf, lg.dir)
         let cv = 4.5 * 4.5
@@ -843,7 +905,7 @@ priv fn build_ellipsoids(mut rg: RigRenderer, mut sk: Skeleton, p: Pose, hi: boo
     // Tail (part 5)
     let tail_start = rg.count
     for i in 0..=TAIL_N {
-        add_iso_sphere(mut rg, PART_TAIL, sk.tail[i], tail_radius(i.to_f64()), false, floor_y, p00, p01, p02, p11, p12, p22)
+        add_iso_sphere(mut rg, PART_TAIL, sk.tail[i], tail_radius(shape, i.to_f64()), false, floor_y, p00, p01, p02, p11, p12, p22)
         if hi && i < TAIL_N {
             let r0 = sk.tail[if i > 0 { i - 1 } else { 0 }]
             let e0 = sk.tail[i]
@@ -854,7 +916,7 @@ priv fn build_ellipsoids(mut rg: RigRenderer, mut sk: Skeleton, p: Pose, hi: boo
                 (9.0 * (e0.y + o0.y) - r0.y - s0.y) / 16.0,
                 (9.0 * (e0.z + o0.z) - r0.z - s0.z) / 16.0
             )
-            add_iso_sphere(mut rg, PART_TAIL, mid_pt, tail_radius(i.to_f64() + 0.5), false, floor_y, p00, p01, p02, p11, p12, p22)
+            add_iso_sphere(mut rg, PART_TAIL, mid_pt, tail_radius(shape, i.to_f64() + 0.5), false, floor_y, p00, p01, p02, p11, p12, p22)
         }
     }
     rg.chains.push(ChainRange { part: PART_TAIL, a: tail_start, b: rg.count - 1, rim: 1 })
@@ -874,7 +936,7 @@ priv fn build_ellipsoids(mut rg: RigRenderer, mut sk: Skeleton, p: Pose, hi: boo
         for q in 0..ear_steps {
             let eq = q.to_f64() / (ear_steps - 1).to_f64()
             let dist_v = EAR_H * (0.4 * eq + 0.6 * eq * eq)
-            let sl = ear_slice(side, ear_p, dist_v)
+            let sl = ear_slice(shape, side, ear_p, dist_v)
             let ca = std.f64.cos(sl.a)
             let sa = std.f64.sin(sl.a)
             let cb = std.f64.cos(sl.b)
@@ -892,6 +954,51 @@ priv fn build_ellipsoids(mut rg: RigRenderer, mut sk: Skeleton, p: Pose, hi: boo
         add_axes_ellipsoid(mut rg, PART_SKULL, sk.head, sk.hx, sk.hy, sk.hz, SKULL_X * 0.995, SKULL_Y * 0.995, SKULL_Z * 0.995)
         rg.chains.push(ChainRange { part: ear_pid, a: base_idx, b: rg.count - 1, rim: 0 })
     }
+    if shape.longhair { add_longhair_tufts(mut rg, sk, floor_y) }
+}
+
+/// Two fur locks sharing one root: a tip-root-tip chain whose hulls taper to points. Locks rest on
+/// the floor instead of sinking through it when the cat lies down.
+priv fn add_tuft_pair(mut rg: RigRenderer, part: i32, tip_a: Vec3, root: Vec3, root_r: f64, tip_b: Vec3, floor_y: f64) {
+    let start = rg.count
+    let pts: [Vec3; 3] = [tip_a, root, tip_b]
+    for i in 0u64..3 {
+        let r = if i == 1 { root_r } else { 1.0 }
+        let c = v3(pts[i].x, std.f64.max(pts[i].y, floor_y + (if i == 1 { r } else { 2.5 })), pts[i].z)
+        add_axes_ellipsoid(mut rg, part, c, v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), v3(0.0, 0.0, 1.0), r, r, r)
+    }
+    rg.chains.push(ChainRange { part, a: start, b: rg.count - 1, rim: RIM_TUFT })
+}
+
+/// Longhair coat volume: two swept cheek locks per side, a forked chest ruff and plume barbs.
+priv fn add_longhair_tufts(mut rg: RigRenderer, sk: Skeleton, floor_y: f64) {
+    let bib = ruff_anchor(sk)
+    let spine = v3_nrm(v3_sub(sk.chest, sk.pelvis), v3(0.0, 0.0, 1.0))
+    let side = v3_cross(sk.back, spine)
+    let down = v3_nrm(v3_add(v3(-sk.back.x, -sk.back.y, -sk.back.z), spine, 0.5 - 1.6 * sk.up), v3(0.0, -1.0, 0.0))
+    let hem = v3_add(bib, down, 13.0)
+    add_tuft_pair(mut rg, PART_BODY, v3_add(hem, side, 16.0), bib, 13.5, v3_add(hem, side, -16.0), floor_y)
+    for si in 0i32..2 {
+        let s = if si == 0 { 1.0 } else { -1.0 }
+        add_tuft_pair(
+            mut rg, PART_SKULL, head_pt(sk, s * 32.0, -17.0, -2.0),
+            head_pt(sk, s * 13.5, -7.5, 1.5), 10.5, head_pt(sk, s * 23.0, -31.0, 0.0), floor_y
+        )
+    }
+    // Soft barbs on the plume, swept toward the tip. They spread in the view plane and shrink away
+    // smoothly when the tail points at the camera, so turning never pops them.
+    let at: u64 = 7
+    let along = v3_nrm(v3_sub(sk.tail[at + 1], sk.tail[at - 1]), v3(0.0, 1.0, 0.0))
+    let out = v3_cross(along, v3(0.0, SIN_ELEV, COS_ELEV))
+    let r = tail_radius(sk.shape, at.to_f64())
+    let mid = v3_add(sk.tail[at], along, 8.0)
+    add_tuft_pair(mut rg, PART_TAIL, v3_add(mid, out, r + 2.4), sk.tail[at], r * 0.9, v3_add(mid, out, -r - 2.4), floor_y)
+}
+
+/// Centre of the longhair ruff: under the chin, in front of the breastbone.
+priv fn ruff_anchor(sk: Skeleton) -> Vec3 {
+    let spine = v3_nrm(v3_sub(sk.chest, sk.pelvis), v3(0.0, 0.0, 1.0))
+    v3_add(v3_add(v3_lerp(sk.chest, sk.head, 0.2), spine, 6.0 * (1.0 - sk.up)), sk.back, -6.0 - 3.0 * sk.up)
 }
 
 priv fn project_supports(mut rg: RigRenderer, step: u64) {
@@ -1502,6 +1609,7 @@ priv fn draw_shadow(mut rg: RigRenderer, canvas: u64, p: Pose, hi: bool) needs {
         Win32.d2d_path_begin(canvas)
         for ci in 0..rg.chains.len() {
             let ch = rg.chains[ci]
+            if ch.rim == RIM_TUFT { continue }
             let step: u64 = if ch.part >= PART_EAR_L && ch.b > ch.a { ch.b - ch.a }
                 else if ch.a == ch.b { 1 }
                 else if ch.part == PART_TAIL { 2 }
@@ -1841,7 +1949,7 @@ priv fn draw_orange_stripes(rg: RigRenderer, mut bs: BandScratch, canvas: u64, s
         let idx = std.f64.floor(ct).to_u64()
         let pos = v3_lerp(sk.tail[idx], sk.tail[idx + 1], ct - idx.to_f64())
         let tan = v3_nrm(v3_sub(sk.tail[idx + 1], sk.tail[idx]), v3(0.0, 1.0, 0.0))
-        ring_band(rg, mut bs, canvas, pos, tan, v3(0.0, SIN_ELEV, COS_ELEV), tail_radius(ct), 1.75, 1.25, 10, 2.0, false)
+        ring_band(rg, mut bs, canvas, pos, tan, v3(0.0, SIN_ELEV, COS_ELEV), tail_radius(sk.shape, ct), 1.75, 1.25, 10, 2.0, false)
     }
     Win32.d2d_fill(canvas, COL_ORANGE_STRIPE, 1.0, 0)
 
@@ -1854,7 +1962,7 @@ priv fn draw_orange_stripes(rg: RigRenderer, mut bs: BandScratch, canvas: u64, s
             let u = tips[ti]
             let idx = if std.f64.floor(u).to_u64() >= TAIL_N { TAIL_N - 1 } else { std.f64.floor(u).to_u64() }
             let pr = project3(v3_lerp(sk.tail[idx], sk.tail[idx + 1], u - idx.to_f64()))
-            let rr = tail_radius(u) + 0.9
+            let rr = tail_radius(sk.shape, u) + 0.9
             Win32.d2d_move_to(canvas, pr.x + rr, pr.y)
             Win32.d2d_arc(canvas, pr.x, pr.y, rr, 0.0, std.f64.TAU)
             Win32.d2d_close_path(canvas)
@@ -1970,17 +2078,34 @@ priv fn coat_style(coat: Coat) -> CoatStyle {
             show_nose: true
         }
         .Ragdoll => CoatStyle {
-            fur: 0xF0E4D0
-            rim: 0x6B5546
-            patch_a: 0x5B4235
+            fur: 0xEADBC5
+            rim: 0x7A6353
+            patch_a: 0x5E4538
             patch_b: 0xFFFDF8
             eye: 0x2A1D16
-            lid: 0x2A1D16
-            iris: 0x4F9BE0
+            lid: 0xF3E2CC
+            iris: 0x6BB8F7
             pupil: 0x17110E
             mouth: COL_MOUTH_ORANGE
             spinner: 0x4F9BE0
-            nose: 0x4A352A
+            nose: 0xE79A97
+            pattern: .Patches
+            outline: true
+            filled_iris: true
+            show_nose: true
+        }
+        .Siamese => CoatStyle {
+            fur: 0xF7ECD8
+            rim: 0x7D6250
+            patch_a: 0xA98468
+            patch_b: 0x3E2A22
+            eye: 0x1B110D
+            lid: 0xF3DFC4
+            iris: 0x86D3FA
+            pupil: 0x17110E
+            mouth: COL_MOUTH_BLACK
+            spinner: 0x86D3FA
+            nose: 0x1B110D
             pattern: .Patches
             outline: true
             filled_iris: true
@@ -2023,17 +2148,34 @@ priv fn coat_style(coat: Coat) -> CoatStyle {
     }
 }
 
+pub const MAX_COAT_SHAPES: u64 = 24
+/// `CoatShape.group` covering the skull and both ears, so a marking crosses their seam cleanly.
+const GROUP_HEAD: i32 = 9
+
+@derive(Copy, Eq)
+pub enum CoatShapeKind {
+    Ball
+    /// Everything on the spine side of `c`.
+    Plane
+    /// Everything on the belly side of `c`.
+    Belly
+    /// Ball flattened toward the view axis, so an ear and the skull behind it share one edge.
+    EarCap
+    /// Inverted V on the front of the head: apex at `c`, widening downward by `r` per unit.
+    Blaze
+}
+
 @derive(Copy)
 pub struct CoatShape {
     pub group: i32 = -1
     pub layer: i32 = 0
-    pub plane: bool = false
+    pub kind: CoatShapeKind = .Ball
     pub c: Vec3 = Vec3 {}
     pub r: f64 = 0.0
 }
 
 /// Build bone-anchored 3D coat color shapes on stack (zero heap allocations).
-pub fn build_coat_shapes(coat: Coat, sk: Skeleton, mut out: [CoatShape; 20]) -> u64 {
+pub fn build_coat_shapes(coat: Coat, sk: Skeleton, mut out: [CoatShape; 24]) -> u64 {
     let n: u64 = 0
     let f = v3_nrm(v3_sub(sk.chest, sk.pelvis), v3(0.0, 0.0, 1.0))
     let sd = v3_cross(sk.back, f)
@@ -2053,19 +2195,35 @@ pub fn build_coat_shapes(coat: Coat, sk: Skeleton, mut out: [CoatShape; 20]) -> 
             out[n] = CoatShape { group: 3, layer: 0, c: sk.leg_bl.hip, r: 12.0 }; n += 1
         }
         .Ragdoll => {
-            out[n] = CoatShape { group: 6, layer: 0, c: head_pt(sk, 0.0, 1.0, 22.0), r: 16.5 }; n += 1
+            // Seal bicolor: dark mask, ears and plume; white blaze, ruff, belly and legs.
+            out[n] = CoatShape { group: 6, layer: 0, c: head_pt(sk, 0.0, 9.0, 9.0), r: 23.5 }; n += 1
+            out[n] = CoatShape { group: 6, layer: 1, kind: .Blaze, c: head_pt(sk, 0.0, 15.0, 0.0), r: 0.42 }; n += 1
+            out[n] = CoatShape { group: 6, layer: 1, c: head_pt(sk, 0.0, -25.0, 6.0), r: 24.5 }; n += 1
             out[n] = CoatShape { group: 7, layer: 0, c: sk.head, r: 200.0 }; n += 1
             out[n] = CoatShape { group: 8, layer: 0, c: sk.head, r: 200.0 }; n += 1
             out[n] = CoatShape { group: 5, layer: 0, c: sk.head, r: 400.0 }; n += 1
+            out[n] = CoatShape { group: 0, layer: 1, c: ruff_anchor(sk), r: 18.0 }; n += 1
+            out[n] = CoatShape { group: 0, layer: 1, kind: .Belly, c: v3_add(sk.mid, sk.back, mix(-6.0, -2.0, sk.up)) }; n += 1
             for i in 0u64..4 {
-                out[n] = CoatShape { group: 1 + i.to_i32(), layer: 0, c: legs[i], r: 12.8 }; n += 1
-                out[n] = CoatShape { group: 1 + i.to_i32(), layer: 1, c: v3_add(legs[i], v3(0.0, 1.0, 0.0), -2.2), r: 8.2 }; n += 1
+                out[n] = CoatShape { group: 1 + i.to_i32(), layer: 1, c: legs[i], r: if i < 2 { 19.0 } else { 15.0 } }; n += 1
             }
-            out[n] = CoatShape { group: 0, layer: 1, c: v3_add(v3_add(sk.chest, f, 10.0), sk.back, -8.0), r: 14.5 }; n += 1
+        }
+        .Siamese => {
+            // Seal point: every dark extremity (layer B) sits inside a warm transition ring (layer A).
+            let mask = head_pt(sk, 0.0, -2.0, 19.0)
+            out[n] = CoatShape { group: 6, layer: 0, c: mask, r: 19.0 }; n += 1
+            out[n] = CoatShape { group: 6, layer: 1, c: mask, r: 16.6 }; n += 1
+            out[n] = CoatShape { group: GROUP_HEAD, layer: 1, kind: .EarCap, c: sk.ear_l_tip, r: 18.0 }; n += 1
+            out[n] = CoatShape { group: GROUP_HEAD, layer: 1, kind: .EarCap, c: sk.ear_r_tip, r: 18.0 }; n += 1
+            out[n] = CoatShape { group: 5, layer: 1, c: sk.head, r: 400.0 }; n += 1
+            for i in 0u64..4 {
+                out[n] = CoatShape { group: 1 + i.to_i32(), layer: 0, c: legs[i], r: 16.5 }; n += 1
+                out[n] = CoatShape { group: 1 + i.to_i32(), layer: 1, c: legs[i], r: 12.5 }; n += 1
+            }
         }
         .Silver | .Golden => {
             // Smooth shaded saddle along spine + chest/muzzle highlight + ear/tail tips.
-            out[n] = CoatShape { group: 0, layer: 0, plane: true, c: v3_add(sk.mid, sk.back, r * 0.42), r: 0.0 }; n += 1
+            out[n] = CoatShape { group: 0, layer: 0, kind: .Plane, c: v3_add(sk.mid, sk.back, r * 0.42), r: 0.0 }; n += 1
             out[n] = CoatShape { group: 0, layer: 1, c: v3_add(v3_add(sk.chest, f, 10.0), sk.back, -8.0), r: 14.5 }; n += 1
             out[n] = CoatShape { group: 6, layer: 0, c: head_pt(sk, 0.0, 24.0, -4.0), r: 15.0 }; n += 1
             out[n] = CoatShape { group: 6, layer: 1, c: head_pt(sk, 0.0, -11.0, 20.0), r: 10.8 }; n += 1
@@ -2081,10 +2239,18 @@ pub fn build_coat_shapes(coat: Coat, sk: Skeleton, mut out: [CoatShape; 20]) -> 
     n
 }
 
+/// Signed distance to the facial inverted V, measured across the front half of the skull.
+priv fn blaze_distance(sk: Skeleton, q: Vec3, slope: f64) -> f64 {
+    let across = std.f64.abs(v3_dot(q, sk.hx)) / HEAD_SCALE
+    let below = -v3_dot(q, sk.hy) / HEAD_SCALE
+    let ahead = v3_dot(q, sk.hz) / HEAD_SCALE
+    std.f64.max((across - slope * below) / std.f64.sqrt(1.0 + slope * slope), -ahead)
+}
+
 /// Evaluate 2x-downsampled visible-surface coat patch fields into `copy_sdf` (layer A) and
 /// `tmp_sdf` (layer B) with zero heap allocations.
 pub fn eval_coat_patches(mut rg: RigRenderer, sk: Skeleton, coat: Coat) -> (u64, u64, f64) {
-    let shapes: [CoatShape; 20] = [CoatShape {}; 20]
+    let shapes: [CoatShape; 24] = [CoatShape {}; 24]
     let ns = build_coat_shapes(coat, sk, mut shapes)
     let k: u64 = 2
     let gw2 = (rg.gw + k - 1) / k + 1
@@ -2126,9 +2292,19 @@ pub fn eval_coat_patches(mut rg: RigRenderer, sk: Skeleton, coat: Coat) -> (u64,
             let pt = v3(px, z_w * SIN_ELEV - py * COS_ELEV, z_w * COS_ELEV + py * SIN_ELEV)
             for s in 0..ns {
                 let sh = shapes[s]
-                if sh.group != g { continue }
+                if sh.group != g && !(sh.group == GROUP_HEAD && g >= PART_SKULL) { continue }
                 let q = v3_sub(pt, sh.c)
-                let d = clamp_f64(if sh.plane { -v3_dot(q, sk.back) } else { v3_len(q) - sh.r }, -6.0, 6.0)
+                let raw = match sh.kind {
+                    .Ball => v3_len(q) - sh.r
+                    .EarCap => {
+                        let depth = q.y * SIN_ELEV + q.z * COS_ELEV
+                        std.f64.sqrt(std.f64.max(0.0, v3_dot(q, q) - 0.8 * depth * depth)) - sh.r
+                    }
+                    .Plane => -v3_dot(q, sk.back)
+                    .Belly => v3_dot(q, sk.back)
+                    .Blaze => blaze_distance(sk, q, sh.r)
+                }
+                let d = clamp_f64(raw, -6.0, 6.0)
                 if sh.layer == 0 {
                     rg.copy_sdf[i] = std.f64.min(rg.copy_sdf[i], d)
                 } else {
@@ -2429,7 +2605,7 @@ priv fn draw_rim(mut rg: RigRenderer, canvas: u64, px_scale: f64, sk: Skeleton, 
     Win32.d2d_path_begin(canvas)
     for ci in 0..rg.chains.len() {
         let ch = rg.chains[ci]
-        if ch.rim == 0 { continue }
+        if ch.rim <= 0 { continue }
         let r_bit: u32 = 1u32 << ch.part.to_u32()
         let mask: u32 = if ch.rim == 1 { r_bit }
             else if ch.rim == 2 { r_bit | (1u32 << PART_EAR_L.to_u32()) | (1u32 << PART_EAR_R.to_u32()) }
@@ -2865,7 +3041,7 @@ pub fn RigRenderer.draw(
 ) needs { Win32 } {
     let hi = scale > 3.0
     let step: u64 = if hi { 1 } else { 2 }
-    let sk = solve_skeleton(p)
+    let sk = solve_breed_skeleton(p, body_shape(coat))
     build_ellipsoids(mut rg, mut sk, p, false)
 
     Win32.d2d_save(canvas)
@@ -2893,7 +3069,7 @@ pub fn RigRenderer.draw(
     path_smooth_contours(canvas, rg.contours)
     Win32.d2d_fill(canvas, style.fur, 1.0, 0)
 
-    // Clipped coat markings (tabby stripes for orange; visible-surface patch field for calico/ragdoll/silver/golden).
+    // Clipped coat markings (tabby stripes for orange; visible-surface patch field for the two-color coats).
     match style.pattern {
         .Tabby => {
             Win32.d2d_save(canvas)

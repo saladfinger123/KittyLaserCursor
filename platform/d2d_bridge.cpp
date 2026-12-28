@@ -1169,7 +1169,7 @@ int32_t win_show_context_menu(
     wchar_t ver_w[32];
     utf8_to_wide(ver_ptr, ver_len, ver_w, 32);
     wchar_t update_label[96];
-    swprintf(update_label, 96, L"\x68C0\x67E5\x66F4\x65B0 (v%ls)...", ver_w[0] ? ver_w : L"2.2.0");
+    swprintf(update_label, 96, L"\x68C0\x67E5\x66F4\x65B0 (v%ls)...", ver_w[0] ? ver_w : L"2.3.0");
 
     // 猫咪花色 ▸
     HMENU coat_menu = CreatePopupMenu();
@@ -1180,6 +1180,7 @@ int32_t win_show_context_menu(
         AppendMenuW(coat_menu, MF_STRING | (st->coat_id == 3 ? MF_CHECKED : 0), 202, L"\x5E03\x5076");
         AppendMenuW(coat_menu, MF_STRING | (st->coat_id == 4 ? MF_CHECKED : 0), 203, L"\x94F6\x6E10\x5C42");
         AppendMenuW(coat_menu, MF_STRING | (st->coat_id == 5 ? MF_CHECKED : 0), 204, L"\x91D1\x6E10\x5C42");
+        AppendMenuW(coat_menu, MF_STRING | (st->coat_id == 6 ? MF_CHECKED : 0), 205, L"\x66B9\x7F57");
         AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(coat_menu), L"\x732B\x54AA\x82B1\x8272");
     }
 
@@ -1330,7 +1331,7 @@ bool winhttp_fetch_bytes(const std::wstring& url, size_t max_bytes, std::string&
     if (uc.nScheme != INTERNET_SCHEME_HTTPS) return false;
 
     HINTERNET hSession = WinHttpOpen(
-        L"KittyLaserCursor/2.2.0",
+        L"KittyLaserCursor/2.3.0",
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
         WINHTTP_NO_PROXY_NAME,
         WINHTTP_NO_PROXY_BYPASS,
@@ -1474,7 +1475,7 @@ bool winhttp_download_installer(
     DeleteFileW(part_path.c_str());
 
     HINTERNET hSession = WinHttpOpen(
-        L"KittyLaserCursor/2.2.0",
+        L"KittyLaserCursor/2.3.0",
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
         WINHTTP_NO_PROXY_NAME,
         WINHTTP_NO_PROXY_BYPASS,

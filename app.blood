@@ -259,6 +259,9 @@ pub fn run_app(benchmark: bool) -> u8 needs { Win32, std.sys.Env, std.sys.Fs } {
                 } else if cmd == MENU_COAT_GOLDEN {
                     prefs.coat = .Golden
                     let _ = save_preferences(prefs)
+                } else if cmd == MENU_COAT_SIAMESE {
+                    prefs.coat = .Siamese
+                    let _ = save_preferences(prefs)
                 } else if cmd == MENU_SIZE_SMALL {
                     prefs.size = .Small
                     ctrl.set_scale(cat_render_scale(cur_dpi, prefs.size))
@@ -486,18 +489,20 @@ pub fn run_app(benchmark: bool) -> u8 needs { Win32, std.sys.Env, std.sys.Fs } {
                         ctrl.drop()
                         yarn.release(t)
                     }
-                    prefs.coat = if t < 1.8 {
+                    prefs.coat = if t < 1.4 {
                         .Black
-                    } else if t < 3.4 {
+                    } else if t < 2.8 {
                         .Orange
-                    } else if t < 5.0 {
+                    } else if t < 4.2 {
                         .Calico
-                    } else if t < 6.6 {
+                    } else if t < 5.6 {
                         .Ragdoll
-                    } else if t < 8.2 {
+                    } else if t < 7.0 {
                         .Silver
-                    } else {
+                    } else if t < 8.4 {
                         .Golden
+                    } else {
+                        .Siamese
                     }
                     if t >= 8.0 && !bench_rolled {
                         bench_rolled = true

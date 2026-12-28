@@ -43,6 +43,18 @@ test "preferences format and parse roundtrip" {
     assert fallback == Preferences {}
 }
 
+test "every coat round-trips through preferences with a stable id" {
+    let coats = all_coats()
+    let names: [str; 7] = ["black", "orange", "calico", "ragdoll", "silver", "golden", "siamese"]
+    for i in 0u64..7 {
+        assert coats[i].id() == i.to_i32()
+        assert coats[i].as_str() == names[i]
+        assert parse_preferences(format_preferences(Preferences { coat: coats[i] })).coat == coats[i]
+        // Legacy 2-line file.
+        assert parse_preferences("${names[i]}\n78\n").coat == coats[i]
+    }
+}
+
 test "cli run mode parsing" {
     let empty: Vec<str> = []
     assert parse_run_mode(empty) == .Normal
@@ -180,6 +192,15 @@ test "fixed decimal formatters" {
     assert format_fixed3(0.004) == "0.004"
 }
 
+priv fn all_coats() -> [Coat; 7] { [.Black, .Orange, .Calico, .Ragdoll, .Silver, .Golden, .Siamese] }
+
+priv fn all_clips() -> [ClipId; 17] {
+    [
+        .Idle, .Walk, .Run, .Sit, .Loading, .Typing, .LieDown, .Sleep, .Wake,
+        .PawLeft, .PawRight, .PawBoth, .SpinFall, .Purr360, .Stretch, .Meow, .Roll
+    ]
+}
+
 priv fn trace_pose(mut rg: RigRenderer, p: Pose) {
     let sk = solve_skeleton(p)
     build_ellipsoids(mut rg, mut sk, p, false)
@@ -235,36 +256,70 @@ test "clip evaluation and pose lerp do not touch the heap" {
     assert std.f64.abs(m.head.y - (a.head.y + b.head.y) * 0.5) < 1e-9
 }
 
-test "silhouette stays inside the cat window for every clip and heading" {
-    let bank = ClipBank.new()
-    let rg = RigRenderer.new()
-    let ids: [ClipId; 16] = [
-        .Idle, .Walk, .Run, .Sit, .Loading, .LieDown, .Sleep, .Wake,
-        .PawLeft, .PawRight, .PawBoth, .SpinFall, .Purr360, .Stretch, .Meow, .Roll
-    ]
-    let win = cat_window(1.0)
-    // The sticker halo and its antialiasing extend past the fur contour.
-    let halo = OUTLINE_ISO + 2.0
+/// Smallest gap in pixels between the sticker halo and the window edge, over every clip and heading at
+/// several phases, measured through the same geometry path as `RigRenderer.draw`.
+priv fn min_halo_gap(mut rg: RigRenderer, bank: ClipBank, coat: Coat, scale: f64) -> f64 {
+    let clips = all_clips()
+    let win = cat_window(scale)
+    let hi = scale > 3.0
+    let step: u64 = if hi { 1 } else { 2 }
+    // The fine grid above 3x costs several times more per pose, so it samples one phase per heading.
+    let phases: u64 = if hi { 1 } else { 3 }
     let room: f64 = 1e9
-    let points: u64 = 0
-    for i in 0u64..16 {
+    for i in 0u64..17 {
         for k in 0u64..8 {
-            let p = bank.eval(ids[i], k.to_f64() / 7.0, 0.0)
-            p.root.yaw += k.to_f64() * 0.8
-            trace_pose(mut rg, p)
-            let n = rg.contours.pts.len()
-            let j: u64 = 0
-            while j < n {
-                let x = rg.contours.pts[j] + win.anchor_x.to_f64()
-                let y = rg.contours.pts[j + 1] + win.anchor_y.to_f64()
-                room = std.f64.min(room, std.f64.min(std.f64.min(x, win.w.to_f64() - x), std.f64.min(y, win.h.to_f64() - y)))
-                points += 1
-                j += 2
+            for ph in 0u64..phases {
+                let yaw = k.to_f64() * std.f64.TAU / 8.0
+                let p = bank.eval(clips[i], (ph.to_f64() + k.to_f64() / 8.0) / phases.to_f64(), yaw)
+                p.root.yaw += yaw
+                let sk = solve_breed_skeleton(p, body_shape(coat))
+                build_ellipsoids(mut rg, mut sk, p, hi)
+                assert rg.count < MAX_ELLIPSOIDS
+                project_supports(mut rg, step)
+                build_sdf_fields(mut rg, scale, step, sk, p)
+                trace_silhouette(mut rg, OUTLINE_ISO, 6)
+                assert rg.contours.ends.len() >= 1
+                let j: u64 = 0
+                while j < rg.contours.pts.len() {
+                    let x = rg.contours.pts[j] * scale + win.anchor_x.to_f64()
+                    let y = rg.contours.pts[j + 1] * scale + win.anchor_y.to_f64()
+                    room = std.f64.min(room, std.f64.min(std.f64.min(x, win.w.to_f64() - x), std.f64.min(y, win.h.to_f64() - y)))
+                    j += 2
+                }
             }
         }
     }
-    assert points > 5000
-    assert room > halo
+    room
+}
+
+/// Small/medium/large at 100-300% DPI. One pixel is left for antialiasing.
+priv fn assert_halo_fits(coat: Coat) {
+    let bank = ClipBank.new()
+    let rg = RigRenderer.new()
+    let scales: [f64; 6] = [0.55, 0.78, 1.16, 1.56, 2.32, 3.48]
+    for si in 0u64..6 { assert min_halo_gap(mut rg, bank, coat, scales[si]) > 1.0 }
+}
+
+// Black stands in for all five shorthairs: the "share one body" test below pins their silhouettes.
+test "sticker halo stays inside the cat window: shorthair body" { assert_halo_fits(.Black) }
+test "sticker halo stays inside the cat window: longhair ragdoll" { assert_halo_fits(.Ragdoll) }
+test "sticker halo stays inside the cat window: siamese" { assert_halo_fits(.Siamese) }
+
+test "breed silhouettes differ while the other coats share one body" {
+    let p = clip_idle(0.2)
+    p.root.yaw += 1.57
+    let rg = RigRenderer.new()
+    trace_pose(mut rg, p)
+    let base = rg.contours.pts.clone()
+    let coats = all_coats()
+    for ci in 0u64..7 {
+        let sk = solve_breed_skeleton(p, body_shape(coats[ci]))
+        build_ellipsoids(mut rg, mut sk, p, false)
+        project_supports(mut rg, 2)
+        build_sdf_fields(mut rg, 1.56, 2, sk, p)
+        trace_silhouette(mut rg, 0.0, 1)
+        assert (rg.contours.pts == base) == !(coats[ci] is .Ragdoll | .Siamese)
+    }
 }
 
 test "in-place loop smoothing wraps around the seam" {
@@ -625,26 +680,23 @@ test "controller handles loading, typing, hover, and zero steady-state heap allo
     assert ctrl.clip is .Idle
 }
 
-test "all 6 coats patch fields are NaN-free, bounded, and zero-alloc after warmup" {
+test "all 7 coats patch fields are NaN-free, bounded, and zero-alloc after warmup" {
     let bank = ClipBank.new()
     let rg = RigRenderer.new()
-    let coats: [Coat; 6] = [.Black, .Orange, .Calico, .Ragdoll, .Silver, .Golden]
-    let clips: [ClipId; 17] = [
-        .Idle, .Walk, .Run, .Sit, .Loading, .Typing, .LieDown, .Sleep, .Wake,
-        .PawLeft, .PawRight, .PawBoth, .SpinFall, .Purr360, .Stretch, .Meow, .Roll
-    ]
-    let shapes: [CoatShape; 20] = [CoatShape {}; 20]
+    let coats = all_coats()
+    let clips = all_clips()
+    let shapes: [CoatShape; 24] = [CoatShape {}; 24]
 
-    // Warmup across all 6 coats x 17 clips so SDF/contour buffers reach peak capacity.
+    // Warmup across all 7 coats x 17 clips so SDF/contour buffers reach peak capacity.
     for pass in 0i32..2 {
         let h0 = std.perf.heap_allocs()
-        for ci in 0u64..6 {
+        for ci in 0u64..7 {
             let coat = coats[ci]
             for ki in 0u64..17 {
                 let p = bank.eval(clips[ki], 0.35, -0.7)
-                let sk = solve_skeleton(p)
+                let sk = solve_breed_skeleton(p, body_shape(coat))
                 let ns = build_coat_shapes(coat, sk, mut shapes)
-                assert ns <= 20
+                assert ns <= MAX_COAT_SHAPES
                 build_ellipsoids(mut rg, mut sk, p, false)
                 project_supports(mut rg, 2)
                 build_sdf_fields(mut rg, 1.56, 2, sk, p)
@@ -652,6 +704,10 @@ test "all 6 coats patch fields are NaN-free, bounded, and zero-alloc after warmu
                     let dims = eval_coat_patches(mut rg, sk, coat)
                     assert dims.0 >= 3 && dims.1 >= 3
                     let cells = dims.0 * dims.1
+                    for q in 0..cells {
+                        assert rg.copy_sdf[q] >= -6.0 && rg.copy_sdf[q] <= 6.0
+                        assert rg.tmp_sdf[q] >= -6.0 && rg.tmp_sdf[q] <= 6.0
+                    }
                     trace_contours(mut rg.contours, mut rg.edges, rg.copy_sdf.view_of()[0..cells], dims.0, rg.gx, rg.gy, dims.2, 0.0, 2, (0, 0, dims.0 - 1, dims.1 - 1))
                     trace_contours(mut rg.contours, mut rg.edges, rg.tmp_sdf.view_of()[0..cells], dims.0, rg.gx, rg.gy, dims.2, 0.0, 2, (0, 0, dims.0 - 1, dims.1 - 1))
                 }
