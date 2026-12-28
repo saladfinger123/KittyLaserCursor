@@ -195,6 +195,7 @@ static CGFloat primary_screen_height() {
 }
 
 static CGFloat max_backing_scale() {
+    if (!NSApp) return 2.0;
     CGFloat best = 2.0;
     NSArray<NSScreen*>* screens = [NSScreen screens];
     if (screens && screens.count > 0) {
@@ -207,6 +208,7 @@ static CGFloat max_backing_scale() {
 }
 
 static NSPoint top_left_cursor_pt() {
+    if (!NSApp) return NSMakePoint(700.0, 500.0);
     NSPoint p = [NSEvent mouseLocation];
     CGFloat ph = primary_screen_height();
     return NSMakePoint(p.x, ph - p.y);
@@ -664,10 +666,6 @@ struct MacCanvas {
 extern "C" {
 
 int32_t win_init_dpi_and_com(void) {
-    @autoreleasepool {
-        [NSApplication sharedApplication];
-        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
-    }
     return 1;
 }
 
@@ -797,20 +795,19 @@ void win_laser_destroy(uint64_t laser_handle) {
 
 uint64_t win_windows_init(int32_t benchmark) {
     @autoreleasepool {
-        [NSApplication sharedApplication];
-        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
-        if (![NSApp isRunning]) {
-            [NSApp finishLaunching];
-        }
         auto* ctx = new WindowCtx();
         ctx->benchmark = benchmark;
         ctx->last_mouse_tick.store(monotonic_ms_u32());
 
-        NSInteger base_level = CGShieldingWindowLevel();
-        ctx->cat_win = create_overlay_window(base_level);
-        ctx->yarn_win = create_overlay_window(base_level + 1);
-
         if (!benchmark) {
+            [NSApplication sharedApplication];
+            [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+            if (![NSApp isRunning]) {
+                [NSApp finishLaunching];
+            }
+            NSInteger base_level = CGShieldingWindowLevel();
+            ctx->cat_win = create_overlay_window(base_level);
+            ctx->yarn_win = create_overlay_window(base_level + 1);
             ctx->menu_target = [[KLCMenuTarget alloc] init];
             ctx->menu_target->owner = ctx;
             ctx->menu_target->selectedTag = 0;
@@ -958,7 +955,8 @@ int32_t win_set_pointer_capture(uint64_t ctx_handle, int32_t on) {
 }
 
 int32_t win_pump_messages(uint64_t ctx_handle, int32_t max_msgs) {
-    (void)ctx_handle;
+    auto* ctx = reinterpret_cast<WindowCtx*>(static_cast<uintptr_t>(ctx_handle));
+    if ((ctx && ctx->benchmark) || !NSApp) return 0;
     @autoreleasepool {
         int32_t n = 0;
         while (n < max_msgs) {
@@ -997,6 +995,15 @@ int32_t win_is_left_button_down(void) {
 
 int32_t win_monitor_from_point(int32_t x, int32_t y, WinMonitor* out) {
     if (!out) return 0;
+    if (!NSApp) {
+        out->handle = 1ULL;
+        out->left = 0;
+        out->top = 0;
+        out->right = 1440;
+        out->bottom = 900;
+        out->dpi = 1.0;
+        return 1;
+    }
     @autoreleasepool {
         CGFloat ph = primary_screen_height();
         NSPoint cocoa_pt = NSMakePoint(static_cast<CGFloat>(x), ph - static_cast<CGFloat>(y));
@@ -1402,6 +1409,13 @@ int32_t win_wait_timer_or_input(uint64_t ctx_handle, uint64_t timer_handle, uint
         if (wait_s > 0.25) wait_s = 0.25;
     }
 
+    if ((ctx && ctx->benchmark) || !NSApp) {
+        if (wait_s > 0.0005) {
+            usleep(static_cast<useconds_t>(wait_s * 1e6));
+        }
+        return 0;
+    }
+
     @autoreleasepool {
         NSDate* until = [NSDate dateWithTimeIntervalSinceNow:wait_s];
         NSEvent* ev = [NSApp nextEventMatchingMask:NSEventMaskAny
@@ -1505,7 +1519,12 @@ int32_t d2d_end_present(uint64_t handle, uint64_t hwnd_val, int32_t x, int32_t y
     }
     CGContextRestoreGState(c->ctx);
 
-    if (!hwnd_val) return 1;
+    if (!hwnd_val) {
+        CGImageRef img = CGBitmapContextCreateImage(c->ctx);
+        if (!img) return 0;
+        CGImageRelease(img);
+        return 1;
+    }
     @autoreleasepool {
         CGImageRef img = CGBitmapContextCreateImage(c->ctx);
         if (!img) return 0;
