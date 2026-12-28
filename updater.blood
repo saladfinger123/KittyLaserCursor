@@ -1,6 +1,6 @@
 namespace catcursor
 
-pub const APP_VERSION: str = "2.3.1"
+pub const APP_VERSION: str = "2.4.0"
 pub const UPDATE_REPO_OWNER: str = "saladfinger123"
 pub const UPDATE_REPO_NAME: str = "KittyLaserCursor"
 
@@ -112,7 +112,26 @@ priv fn truncate_notes(body: str, max_bytes: u64) -> str {
     "$prefix..."
 }
 
+/// Return the release architecture selector for the current host OS and CPU.
+pub fn current_release_arch(is_arm64: bool) -> str {
+    if std.os.macos() {
+        if is_arm64 { "macos-arm64" } else { "macos-x64" }
+    } else if is_arm64 {
+        "arm64"
+    } else {
+        "x64"
+    }
+}
+
 priv fn asset_matches_arch(lower_name: str, lower_arch: str) -> i32 {
+    if lower_arch.starts_with("macos-") {
+        if !lower_name.ends_with(".dmg") { return 0 }
+        if lower_name.contains("$lower_arch.dmg") { return 3 }
+        let cpu = lower_arch[6..lower_arch.len()].clone()
+        if lower_name.contains("macos") && lower_name.contains(cpu) { return 2 }
+        if lower_name.contains("macos") || lower_name.contains("universal") { return 1 }
+        return 0
+    }
     if !lower_name.ends_with(".exe") { return 0 }
     if lower_name.contains("setup-$lower_arch.exe") || lower_name.contains("setup_$lower_arch.exe") {
         return 3

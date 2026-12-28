@@ -1,7 +1,7 @@
 Package {
     name: "catcursor"
     entry: "catcursor.main"
-    version: "2.3.1"
+    version: "2.4.0"
     ffi: Ffi {
         symbols: ["win_*", "d2d_*"]
         windows: Link {
@@ -24,6 +24,11 @@ Package {
                 "ucrt",
             ]
             ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+        macos: Link {
+            c_sources: ["platform/macos_bridge.mm"]
+            c_flags: ["-std=c++17", "-O2"]
+            frameworks: ["Cocoa", "QuartzCore", "CoreGraphics", "CoreFoundation", "ApplicationServices"]
         }
     }
 }

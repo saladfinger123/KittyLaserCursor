@@ -142,6 +142,28 @@ pub struct FxPose {
     pub phase: f64 = 0.0
 }
 
+pub const SKID_PUFFS: u64 = 5
+
+/// Ground effects of a drift, anchored where the paws scraped the floor: two skid streaks (outer front
+/// and hind paw) and a few dust puffs. Points are world ground offsets from the root. `CatController`
+/// fills this in after pose blending, so like `spinner` it is not one of the packed channels.
+pub struct SkidFx {
+    pub amt: f64 = 0.0
+    /// Unit slide direction and scraped length.
+    pub dx: f64 = 0.0
+    pub dz: f64 = 0.0
+    pub len: f64 = 0.0
+    /// Leading ends of the front and hind streaks.
+    pub ax: f64 = 0.0
+    pub az: f64 = 0.0
+    pub bx: f64 = 0.0
+    pub bz: f64 = 0.0
+    pub puff_n: u64 = 0
+    pub puff_x: [f64; 5] = [0.0; 5]
+    pub puff_z: [f64; 5] = [0.0; 5]
+    pub puff_age: [f64; 5] = [0.0; 5]
+}
+
 pub struct Pose {
     pub root: RootPose = RootPose {}
     pub pelvis: BodyPose = BodyPose { x: 0.0, y: 25.0, z: -15.0, roll: 0.0 }
@@ -159,6 +181,7 @@ pub struct Pose {
     pub spinner: SpinnerPose = SpinnerPose {}
     pub shadow: ShadowPose = ShadowPose {}
     pub fx: FxPose = FxPose {}
+    pub skid: SkidFx = SkidFx {}
 }
 
 pub fn Pose.rest() -> Pose {

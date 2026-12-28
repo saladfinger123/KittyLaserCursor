@@ -2,7 +2,7 @@
   <img src="Assets/AppIcon.png" width="120" alt="KittyLaserCursor">
   <h1>KittyLaserCursor</h1>
   <p>把鼠标指针变成红色激光点，让一只小猫在桌面上追它。</p>
-  <p><a href="https://github.com/saladfinger123/KittyLaserCursor/releases/latest"><strong>下载</strong></a> · Windows x64 / ARM64 · 单个 exe，不到 1 MB</p>
+  <p><a href="https://github.com/saladfinger123/KittyLaserCursor/releases/latest"><strong>下载</strong></a> · Windows x64 / ARM64 & macOS Apple Silicon</p>
 </div>
 
 ## 下载
@@ -11,14 +11,17 @@
 
 | 你的电脑 | 安装版 | 便携版 |
 | --- | --- | --- |
-| Intel / AMD | `...-Setup-x64.exe` | `...-Windows-x64.zip` |
-| 骁龙 / Windows on ARM | `...-Setup-arm64.exe` | `...-Windows-arm64.zip` |
+| Windows (Intel / AMD) | `...-Setup-x64.exe` | `...-Windows-x64.zip` |
+| Windows (骁龙 / ARM64) | `...-Setup-arm64.exe` | `...-Windows-arm64.zip` |
+| macOS (Apple Silicon M1–M4) | `...-macOS-arm64.dmg` | `...-macOS-arm64.zip` |
+
+> macOS 版暂未做 Apple 公证，首次打开若提示“无法验证开发者”，请在「访达 → 应用程序」中右键打开，或在终端执行 `xattr -cr /Applications/KittyLaserCursor.app`。
 
 ## 怎么玩
 
 | 你做什么 | 小猫做什么 |
 | --- | --- |
-| 移动鼠标 | 跟着追，离得远就冲刺 |
+| 移动鼠标 | 跟着追，离得远就冲刺；高速急转会刹车漂移 |
 | 停下不动 | 走到旁边让开，然后坐下、趴下、睡着 |
 | 左 / 右 / 中键单击 | 左爪、右爪、双爪拍过去 |
 | 滚动滚轮 | 团成球打滚 |
@@ -28,7 +31,7 @@
 
 右键托盘图标可以调整花色（7 种：黑猫、橘猫、三花、长毛布偶、银渐层、金渐层、暹罗）、大小、透明度，激光点的大小和颜色，以及开机启动。双击托盘图标暂停或继续。
 
-只有普通箭头、链接手形和后台忙这几种指针会换成激光点，文字输入、缩放等指针保持原样。
+Windows 下只有普通箭头、链接手形和后台忙这几种指针会换成激光点，文字输入、缩放等指针保持原样；macOS 下在系统指针上方叠加激光点浮层，不会修改系统指针。
 
 ## 隐私
 
@@ -49,14 +52,18 @@ KittyLaserCursor 只在本机处理数据。
 
 ## 从源码构建
 
-项目用 Blood 语言编写，另有一个 C++ 文件对接 Windows API 和 Direct2D。GitHub 还不认识 `.blood` 文件，所以右侧的语言占比没有算进主体代码。
+项目用 Blood 语言编写，另各有一个平台桥接文件（Windows 为 Direct2D/Win32 C++，macOS 为 Cocoa/CoreGraphics Objective-C++）。GitHub 还不认识 `.blood` 文件，所以右侧的语言占比没有算进主体代码。
 
-需要 Blood 工具链（已验证 `0.0.23`）和 Visual Studio 2022 Build Tools。
+Windows 需要 Blood 工具链（已验证 `0.0.23`）和 Visual Studio 2022 Build Tools；macOS 需要 macOS 15+ Apple Silicon、Xcode Command Line Tools 与 Blood 工具链。
 
 ```powershell
+# Windows
 .\tools\build.ps1                       # ARM64
 .\tools\build.ps1 -Target windows-x64   # x64
 .\tools\build.ps1 -Target all           # 两个都构建
+
+# macOS (Apple Silicon)
+./tools/build_macos.sh                  # 生成 .app、.dmg 与 .zip
 
 blood check
 blood test

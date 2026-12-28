@@ -1,0 +1,86 @@
+name: Build macOS Installer
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional GitHub Release tag to attach macOS DMG/ZIP (e.g. v2.4.0)"
+        required: false
+        default: ""
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos-arm64:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.23 (macos-arm64)
+        run: |
+          set -euo pipefail
+          VER=0.0.23
+          ARCHIVE="blood-${VER}-macos-arm64.tar.gz"
+          BASE="https://github.com/anomalyco/blood/releases/download/v${VER}"
+          TMP="$(mktemp -d)"
+          curl -fsSL "${BASE}/${ARCHIVE}" -o "${TMP}/${ARCHIVE}"
+          curl -fsSL "${BASE}/SHA256SUMS.txt" -o "${TMP}/SHA256SUMS.txt"
+          (cd "${TMP}" && grep "  ${ARCHIVE}$" SHA256SUMS.txt > archive.sha256 && shasum -a 256 -c archive.sha256)
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf "${TMP}/${ARCHIVE}" -C "$HOME/.local/blood"
+          rm -rf "${TMP}"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+          "$HOME/.local/blood/blood" --version
+
+      - name: Build, test, benchmark, and package macOS DMG/ZIP
+        run: |
+          chmod +x tools/build_macos.sh
+          ./tools/build_macos.sh
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: KittyLaserCursor-macOS-arm64
+          path: |
+            dist/KittyLaserCursor-*-macOS-arm64.dmg
+            dist/KittyLaserCursor-macOS-arm64.zip
+            dist/SHA256SUMS-macos.txt
+
+      - name: Attach macOS artifacts to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.release_tag }}"
+          if [ -z "$TAG" ] && [ "${{ github.ref_type }}" = "tag" ]; then
+            TAG="${{ github.ref_name }}"
+          fi
+          if [ -z "$TAG" ]; then
+            echo "No release tag specified; skipping release upload."
+            exit 0
+          fi
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG does not exist yet; skipping release upload."
+            exit 0
+          fi
+          gh release upload "$TAG" \
+            dist/KittyLaserCursor-*-macOS-arm64.dmg \
+            dist/KittyLaserCursor-macOS-arm64.zip \
+            --clobber
+
+          # Merge macOS checksums into SHA256SUMS.txt on the release
+          TMP_SUMS="$(mktemp -d)"
+          if gh release download "$TAG" -p "SHA256SUMS.txt" -D "$TMP_SUMS" 2>/dev/null; then
+            grep -v "macOS-arm64" "$TMP_SUMS/SHA256SUMS.txt" > "$TMP_SUMS/merged.txt" || true
+          else
+            : > "$TMP_SUMS/merged.txt"
+          fi
+          cat dist/SHA256SUMS-macos.txt >> "$TMP_SUMS/merged.txt"
+          mv "$TMP_SUMS/merged.txt" "$TMP_SUMS/SHA256SUMS.txt"
+          gh release upload "$TAG" "$TMP_SUMS/SHA256SUMS.txt" --clobber
+          rm -rf "$TMP_SUMS"

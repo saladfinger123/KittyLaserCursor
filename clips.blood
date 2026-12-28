@@ -8,6 +8,8 @@ pub const RUN_STRIDE: f64 = 100.0
 pub const MEOW_UP: f64 = 0.17
 pub const MEOW_DOWN: f64 = 0.72
 pub const MEOW_END: f64 = 0.95
+/// Drift phase where the paws stop sliding and the hind legs start to push off.
+pub const DRIFT_SLIDE_END: f64 = 0.62
 
 @derive(Copy, Eq, Show)
 pub enum ClipId {
@@ -28,6 +30,7 @@ pub enum ClipId {
     Stretch
     Meow
     Roll
+    Drift
 }
 
 pub fn ClipId.duration(id: ClipId) -> f64 {
@@ -49,13 +52,14 @@ pub fn ClipId.duration(id: ClipId) -> f64 {
         .Stretch => 2.8
         .Meow => 1.1
         .Roll => 0.64
+        .Drift => 0.48
     }
 }
 
 pub fn ClipId.is_loop(id: ClipId) -> bool {
     match id {
         .Idle | .Walk | .Run | .Sit | .Loading | .Typing | .Sleep | .Stretch | .Roll => true
-        .LieDown | .Wake | .PawLeft | .PawRight | .PawBoth | .SpinFall | .Purr360 | .Meow => false
+        .LieDown | .Wake | .PawLeft | .PawRight | .PawBoth | .SpinFall | .Purr360 | .Meow | .Drift => false
     }
 }
 
@@ -177,6 +181,7 @@ pub struct ClipBank {
     pub purr_seq: KeyframeSeq
     pub spin_fall_seq: KeyframeSeq
     pub spin_yaw_lut: Vec<f64>
+    pub drift_seq: KeyframeSeq
 }
 
 pub fn clip_idle(a: f64) -> Pose {
@@ -1034,6 +1039,81 @@ priv fn build_spin_fall_seq() -> KeyframeSeq {
     )
 }
 
+/// Left-hand drift (mirror for right). The body has already swung towards the new heading while it still
+/// slides towards its own right (-x): right paws braced far out, weight leaning left into the turn,
+/// head turned to the new target and tail flung outwards as a counterweight.
+priv fn build_drift_seq() -> KeyframeSeq {
+    let brace = Pose.stand()
+    brace.pelvis = BodyPose { x: 3.0, y: 21.0, z: -15.0, roll: -6.0 * DEG }
+    brace.chest = BodyPose { x: 4.0, y: 21.0, z: 11.0, roll: -8.0 * DEG }
+    brace.head = HeadPose { x: 6.0, y: 43.0, z: 19.0, yaw: 14.0 * DEG, pitch: 2.0 * DEG, roll: -4.0 * DEG }
+    brace.leg_fr = LegPose { x: -15.0, y: 0.0, z: 25.0, curl: 0.0 }
+    brace.leg_fl = LegPose { x: 6.0, y: 0.0, z: 27.0, curl: 0.0 }
+    brace.leg_br = LegPose { x: -14.0, y: 0.0, z: -13.0, curl: 0.0 }
+    brace.leg_bl = LegPose { x: 8.0, y: 0.0, z: -17.0, curl: 0.0 }
+    brace.ear_l = EarPose { pitch: 20.0 * DEG, splay: 10.0 * DEG }
+    brace.ear_r = EarPose { pitch: 20.0 * DEG, splay: 10.0 * DEG }
+    brace.tail = TailPose { lift: 26.0 * DEG, side: -34.0 * DEG, curl_up: 16.0 * DEG, curl_side: -10.0 * DEG }
+
+    let slide = brace.clone()
+    slide.pelvis = BodyPose { x: 8.0, y: 16.5, z: -14.0, roll: -15.0 * DEG }
+    slide.chest = BodyPose { x: 8.5, y: 18.5, z: 11.0, roll: -17.0 * DEG }
+    slide.head = HeadPose { x: 14.0, y: 38.0, z: 19.0, yaw: 24.0 * DEG, pitch: 3.0 * DEG, roll: -13.0 * DEG }
+    slide.leg_fr = LegPose { x: -21.0, y: 0.0, z: 25.0, curl: 0.0 }
+    slide.leg_fl = LegPose { x: 3.0, y: 0.0, z: 30.0, curl: 0.0 }
+    slide.leg_br = LegPose { x: -23.0, y: 0.0, z: -15.0, curl: 0.0 }
+    slide.leg_bl = LegPose { x: 4.0, y: 0.0, z: -20.0, curl: 0.0 }
+    slide.ear_l = EarPose { pitch: 26.0 * DEG, splay: 16.0 * DEG }
+    slide.ear_r = EarPose { pitch: 26.0 * DEG, splay: 16.0 * DEG }
+    slide.tail = TailPose { lift: 20.0 * DEG, side: -92.0 * DEG, curl_up: 34.0 * DEG, curl_side: 12.0 * DEG }
+
+    let dig = slide.clone()
+    dig.pelvis.x = 9.0
+    dig.pelvis.y = 15.5
+    dig.chest.y = 17.5
+    dig.head.x = 15.0
+    dig.head.y = 37.0
+    dig.leg_br.z = -12.0
+    dig.tail.side = -104.0 * DEG
+    dig.tail.curl_side = 20.0 * DEG
+
+    // Hind legs gather under the body, then push off towards the new target.
+    let coil = Pose.stand()
+    coil.pelvis = BodyPose { x: 3.0, y: 19.0, z: -11.0, roll: -5.0 * DEG }
+    coil.chest = BodyPose { x: 3.0, y: 20.0, z: 13.0, roll: -5.0 * DEG }
+    coil.head = HeadPose { x: 4.0, y: 41.0, z: 23.0, yaw: 6.0 * DEG, pitch: 5.0 * DEG, roll: -4.0 * DEG }
+    coil.leg_fr = LegPose { x: -9.0, y: 5.0, z: 25.0, curl: 0.4 }
+    coil.leg_fl = LegPose { x: 7.0, y: 2.0, z: 27.0, curl: 0.2 }
+    coil.leg_br = LegPose { x: -11.0, y: 0.0, z: -8.0, curl: 0.0 }
+    coil.leg_bl = LegPose { x: 9.0, y: 0.0, z: -10.0, curl: 0.0 }
+    coil.ear_l = EarPose { pitch: 20.0 * DEG, splay: 8.0 * DEG }
+    coil.ear_r = EarPose { pitch: 20.0 * DEG, splay: 8.0 * DEG }
+    coil.tail = TailPose { lift: 24.0 * DEG, side: -48.0 * DEG, curl_up: 24.0 * DEG, curl_side: -16.0 * DEG }
+
+    let launch = Pose.stand()
+    launch.pelvis = BodyPose { x: 0.0, y: 26.0, z: -14.0, roll: 0.0 }
+    launch.chest = BodyPose { x: 0.0, y: 31.0, z: 18.0, roll: 0.0 }
+    launch.head = HeadPose { x: 0.0, y: 51.0, z: 31.0, yaw: 0.0, pitch: 2.0 * DEG, roll: 0.0 }
+    launch.leg_fr = LegPose { x: -7.5, y: 9.0, z: 38.0, curl: 0.2 }
+    launch.leg_fl = LegPose { x: 7.5, y: 11.0, z: 35.0, curl: 0.3 }
+    launch.leg_br = LegPose { x: -9.0, y: 0.0, z: -29.0, curl: 0.0 }
+    launch.leg_bl = LegPose { x: 9.0, y: 0.0, z: -32.0, curl: 0.0 }
+    launch.ear_l = EarPose { pitch: 24.0 * DEG, splay: 6.0 * DEG }
+    launch.ear_r = EarPose { pitch: 24.0 * DEG, splay: 6.0 * DEG }
+    launch.tail = TailPose { lift: 14.0 * DEG, side: 6.0 * DEG, curl_up: 14.0 * DEG, curl_side: 8.0 * DEG }
+
+    KeyframeSeq.build(
+        [
+            Keyframe { t: 0.0, pose: brace },
+            Keyframe { t: 0.24, pose: slide },
+            Keyframe { t: 0.5, pose: dig },
+            Keyframe { t: 0.76, pose: coil },
+            Keyframe { t: 1.0, pose: launch },
+        ],
+        KeyframeLag { tail: 0.04, ear_l: 0.02, ear_r: 0.02, head: 0.0 }
+    )
+}
+
 priv fn build_spin_yaw_lut() -> Vec<f64> {
     let q: Vec<f64> = Vec.with_capacity(201)
     q.push(0.0)
@@ -1059,6 +1139,7 @@ pub fn ClipBank.new() -> ClipBank {
         purr_seq: build_purr_seq()
         spin_fall_seq: build_spin_fall_seq()
         spin_yaw_lut: build_spin_yaw_lut()
+        drift_seq: build_drift_seq()
     }
 }
 
@@ -1367,6 +1448,15 @@ pub fn ClipBank.eval(bank: ClipBank, id: ClipId, a: f64, yaw: f64) -> Pose {
             t
         }
         .Roll => clip_roll(a)
+        .Drift => {
+            let t = bank.drift_seq.eval(a)
+            // Braced paws chatter over the floor while they scrape.
+            let q = window_pulse(a, 0.1, DRIFT_SLIDE_END, 0.08) * std.f64.sin(a * 95.0)
+            t.leg_fr.z += 0.9 * q
+            t.leg_br.z -= 0.9 * q
+            t.pelvis.y += 0.4 * q
+            t
+        }
     }
 }
 

@@ -61,6 +61,25 @@ const TUNE_ROLL_PX_HI: f64 = 4500.0
 const TUNE_ROLL_QUIET: f64 = 0.16
 const TUNE_ROLL_FINISH: f64 = 3.3
 const TUNE_ROLL_UP: f64 = 0.9
+/// Drift: minimum carried speed (foreshortened like the gait speeds), minimum on-screen turn away from the
+/// direction of travel, and how far beyond arm's reach the target must be to be worth a skid.
+const TUNE_DRIFT_SPEED: f64 = 430.0
+const TUNE_DRIFT_ANGLE: f64 = 1.15
+const TUNE_DRIFT_BEHIND: f64 = 1.4
+const TUNE_DRIFT_FAR: f64 = 45.0
+const TUNE_DRIFT_LEAD: f64 = 0.05
+const TUNE_DRIFT_MEMORY: f64 = 0.1
+/// Corner anticipation: pointer speed, how sharply it broke away from its own recent course, how far ahead
+/// to look, and how much the cat's own path must bend to follow.
+const TUNE_DRIFT_PTR: f64 = 550.0
+const TUNE_DRIFT_CORNER: f64 = 0.9
+const TUNE_DRIFT_RECENT: f64 = 0.22
+const TUNE_DRIFT_AHEAD: f64 = 0.25
+const TUNE_DRIFT_SKID: f64 = 0.15
+const TUNE_DRIFT_BEND: f64 = 0.75
+const TUNE_DRIFT_COOLDOWN: f64 = 0.9
+const TUNE_DRIFT_TURN: f64 = 19.0
+const TUNE_DRIFT_BOOST: f64 = 1.45
 
 @derive(Copy, Eq, Show)
 pub enum PawSide {
@@ -198,114 +217,109 @@ pub fn ShakeDetector.add(mut s: ShakeDetector, x: f64, y: f64, t_ms: f64) -> boo
     true
 }
 
-priv fn stroke_chain(s: ShakeDetector, min_len: f64, max_dur: f64) -> Vec<Stroke> {
-    let out: Vec<Stroke> = []
-    if s.strokes.is_empty() { return out }
-    let idx = s.strokes.len()
-    while idx > 0 {
-        idx -= 1
-        let st = s.strokes[idx].clone()
-        let max_ratio = TUNE_STRAIGHT + (if st.len < 32.0 { 4.5 } else { 1.5 }) / st.len
-        if st.len < min_len || st.dur > max_dur || st.path / st.len > max_ratio {
+/// Number of newest strokes that form one straight back-and-forth chain.
+priv fn stroke_chain_len(s: ShakeDetector, min_len: f64, max_dur: f64) -> u64 {
+    let n: u64 = 0
+    let total = s.strokes.len()
+    while n < total {
+        let at = total - 1 - n
+        let len = s.strokes[at].len
+        let max_ratio = TUNE_STRAIGHT + (if len < 32.0 { 4.5 } else { 1.5 }) / len
+        if len < min_len || s.strokes[at].dur > max_dur || s.strokes[at].path / len > max_ratio {
             break
         }
-        if !out.is_empty() {
-            let prev = out[out.len() - 1]
-            if st.ux * prev.ux + st.uy * prev.uy > -0.78 || prev.t0 - st.t > 60.0 {
-                break
-            }
+        if n > 0 {
+            let dot = s.strokes[at].ux * s.strokes[at + 1].ux + s.strokes[at].uy * s.strokes[at + 1].uy
+            if dot > -0.78 || s.strokes[at + 1].t0 - s.strokes[at].t > 60.0 { break }
         }
-        out.push(st)
+        n += 1
     }
-    out
+    n
 }
 
-priv fn strokes_evenness(xs: [Stroke], count: u64) -> f64 {
-    let lo = xs[0].len
-    let hi = xs[0].len
+priv fn strokes_evenness(s: ShakeDetector, count: u64) -> f64 {
+    let top = s.strokes.len() - 1
+    let lo = s.strokes[top].len
+    let hi = lo
     for i in 1..count {
-        lo = std.f64.min(lo, xs[i].len)
-        hi = std.f64.max(hi, xs[i].len)
+        lo = std.f64.min(lo, s.strokes[top - i].len)
+        hi = std.f64.max(hi, s.strokes[top - i].len)
     }
     if hi > 0.0 { lo / hi } else { 0.0 }
 }
 
 pub fn ShakeDetector.read(s: ShakeDetector, t_ms: f64) -> ShakeReading {
-    let chain = stroke_chain(s, 7.0, 0.6)
-    if chain.is_empty() || t_ms - chain[0].t >= 420.0 {
+    // Strokes are read newest first, straight from the log, so that reversals stay off the heap.
+    let count = stroke_chain_len(s, 7.0, 0.6)
+    if count == 0 || t_ms - s.strokes[s.strokes.len() - 1].t >= 420.0 {
         return ShakeReading {}
     }
-    let avg_n: u64 = if chain.len() < 2 { chain.len() } else { 2 }
+    let top = s.strokes.len() - 1
+    let avg_n: u64 = if count < 2 { count } else { 2 }
     let cx: f64 = 0.0
     let cy: f64 = 0.0
     let max_len: f64 = 0.0
     for i in 0..avg_n {
-        cx += chain[i].mx / avg_n.to_f64()
-        cy += chain[i].my / avg_n.to_f64()
-        max_len = std.f64.max(max_len, chain[i].len)
+        cx += s.strokes[top - i].mx / avg_n.to_f64()
+        cy += s.strokes[top - i].my / avg_n.to_f64()
+        max_len = std.f64.max(max_len, s.strokes[top - i].len)
     }
 
     // Hard shake check: >= 4 fast, long strokes -> spinFall.
-    if chain.len() >= 4 {
+    if count >= 4 {
         let sum_len: f64 = 0.0
         let sum_dur: f64 = 0.0
         let all_fast = true
         for i in 0u64..4 {
-            sum_len += chain[i].len
-            sum_dur += chain[i].dur
-            if chain[i].len / chain[i].dur < 420.0 {
+            sum_len += s.strokes[top - i].len
+            sum_dur += s.strokes[top - i].dur
+            if s.strokes[top - i].len / s.strokes[top - i].dur < 420.0 {
                 all_fast = false
             }
         }
-        let even = strokes_evenness(chain.view_of(), 4)
+        let even = strokes_evenness(s, 4)
         if sum_dur <= 1.0 && sum_len / 4.0 >= 55.0 && sum_len / sum_dur >= 1100.0 && all_fast && even >= 0.25 {
-            return ShakeReading { kind: .Hard, n: chain.len(), x: cx, y: cy, len: max_len }
+            return ShakeReading { kind: .Hard, n: count, x: cx, y: cy, len: max_len }
         }
     }
 
     // Soft petting check: >= 3 gentle rhythmic strokes -> purr360.
-    let soft: Vec<Stroke> = []
-    let contiguous = true
-    for i in 0..chain.len() {
-        let st = chain[i].clone()
-        let ok = t_ms - st.t0 < 2600.0 && st.len <= 200.0 && st.dur >= 0.06
-        if ok {
-            if !contiguous { break }
-            soft.push(st)
-        } else {
-            contiguous = false
+    let all_soft = true
+    for i in 0..count {
+        if !(t_ms - s.strokes[top - i].t0 < 2600.0 && s.strokes[top - i].len <= 200.0 && s.strokes[top - i].dur >= 0.06) {
+            all_soft = false
         }
     }
-    if soft.len() >= 3 && soft.len() == chain.len() {
+    if count >= 3 && all_soft {
         let sum_len: f64 = 0.0
         let sum_dur: f64 = 0.0
-        for i in 0..soft.len() {
-            sum_len += soft[i].len
-            sum_dur += soft[i].dur
+        for i in 0..count {
+            sum_len += s.strokes[top - i].len
+            sum_dur += s.strokes[top - i].dur
         }
-        let n_f = soft.len().to_f64()
-        let recent_speed = (soft[0].len + soft[1].len) / (soft[0].dur + soft[1].dur)
+        let n_f = count.to_f64()
+        let recent_speed = (s.strokes[top].len + s.strokes[top - 1].len) / (s.strokes[top].dur + s.strokes[top - 1].dur)
         let older_len: f64 = 0.0
         let older_dur: f64 = 0.0
-        for i in 2..soft.len() {
-            older_len += soft[i].len
-            older_dur += soft[i].dur
+        for i in 2..count {
+            older_len += s.strokes[top - i].len
+            older_dur += s.strokes[top - i].dur
         }
         let older_speed = if older_dur > 0.0 { older_len / older_dur } else { 0.0 }
         let cur_dur = std.f64.max(0.03, (s.cur_et - s.cur_pt) / 1000.0)
         let cur_len = std.f64.hypot(s.cur_ex - s.cur_px, s.cur_ey - s.cur_py)
         let growing = (older_speed > 0.0 && recent_speed > 1.5 * older_speed)
-            || (cur_len > 0.6 * soft[0].len && cur_len / cur_dur > 1.5 * 1.25 * sum_len / sum_dur)
-        let drift = std.f64.hypot(soft[0].mx - soft[2].mx, soft[0].my - soft[2].my)
-        let span_s = (t_ms - soft[soft.len() - 1].t0) / 1000.0
-        let even = strokes_evenness(soft.view_of(), 3)
+            || (cur_len > 0.6 * s.strokes[top].len && cur_len / cur_dur > 1.5 * 1.25 * sum_len / sum_dur)
+        let drift = std.f64.hypot(s.strokes[top].mx - s.strokes[top - 2].mx, s.strokes[top].my - s.strokes[top - 2].my)
+        let span_s = (t_ms - s.strokes[top - (count - 1)].t0) / 1000.0
+        let even = strokes_evenness(s, 3)
         let avg_speed = sum_len / sum_dur
         if span_s >= 0.45 && sum_dur / n_f <= 0.36 && avg_speed >= 40.0 && avg_speed < 1100.0
             && recent_speed < 1100.0 && even >= 0.3 && drift < 1.1 * sum_len / n_f && !growing {
-            return ShakeReading { kind: .Soft, n: chain.len(), x: cx, y: cy, len: max_len }
+            return ShakeReading { kind: .Soft, n: count, x: cx, y: cy, len: max_len }
         }
     }
-    ShakeReading { kind: .None, n: chain.len(), x: cx, y: cy, len: max_len }
+    ShakeReading { kind: .None, n: count, x: cx, y: cy, len: max_len }
 }
 
 @derive(Copy)
@@ -587,6 +601,23 @@ pub struct CatController {
     pub grab_x: f64
     pub grab_z: f64
 
+    // Drift: carried momentum, decaying slide velocity, and world-anchored skid effects
+    pub mom_x: f64
+    pub mom_z: f64
+    pub aim_x: f64
+    pub aim_z: f64
+    pub corner_ms: f64
+    pub drift_on: bool
+    pub drift_side: f64
+    pub drift_yaw: f64
+    pub drift_dur: f64
+    pub drift_vx: f64
+    pub drift_vz: f64
+    pub drift_k: f64
+    pub drift_boost: f64
+    pub drift_cd_ms: f64
+    pub skid: SkidFx
+
     // Released-yarn watch gaze (0.6s full + 0.3s fade)
     pub watch_active: bool
     pub watch_t: f64
@@ -784,6 +815,21 @@ pub fn CatController.new(x: f64, y: f64, scale: f64) -> CatController {
         grab_t: 0.0
         grab_x: 0.0
         grab_z: 0.0
+        mom_x: 0.0
+        mom_z: 0.0
+        aim_x: 0.0
+        aim_z: 0.0
+        corner_ms: -1e9
+        drift_on: false
+        drift_side: 1.0
+        drift_yaw: REST_HEADING
+        drift_dur: 0.48
+        drift_vx: 0.0
+        drift_vz: 0.0
+        drift_k: 0.0
+        drift_boost: 0.0
+        drift_cd_ms: -1e9
+        skid: SkidFx {}
         watch_active: false
         watch_t: 0.0
         watch_x: 0.0
@@ -856,6 +902,133 @@ priv fn switch_clip(mut c: CatController, next: ClipId, blend_dur: f64, start_t:
     start_blend(mut c, blend_dur)
 }
 
+/// True while a new drift must not start: anything the user asked for explicitly, or any settling state.
+priv fn drift_blocked(c: CatController, rolling_input: bool) -> bool {
+    !(c.clip is .Idle) || !(c.gait is .Run) || c.now_ms < c.drift_cd_ms
+        || c.paw_active || !c.deferred_paws.is_empty() || rolling_input
+        || c.hold_w > 0.0 || c.last_shake.n >= 2
+        || c.face_active || c.parking || c.parked
+}
+
+/// Angle between two ground vectors as seen on screen.
+priv fn seen_angle(ax: f64, az: f64, bx: f64, bz: f64) -> f64 {
+    let k = SIN_ELEV * SIN_ELEV
+    std.f64.abs(std.f64.atan2((ax * bz - az * bx) * SIN_ELEV, ax * bx + az * bz * k))
+}
+
+/// Start a drift when a fast run is asked to turn sharply. Either the target `(tx, tz)` is already off to
+/// the side or behind, or the pointer has just cut a sharp corner and will be there in a moment.
+priv fn try_start_drift(mut c: CatController, tx: f64, tz: f64, vx: f64, vz: f64) {
+    let speed_e = std.f64.hypot(c.mom_x, c.mom_z * ELEV_POW)
+    if speed_e < TUNE_DRIFT_SPEED { return }
+    let far = c.facts.reach + c.standoff + TUNE_DRIFT_FAR
+    let ix = tx + vx * TUNE_DRIFT_LEAD - c.root_x
+    let iz = tz + vz * TUNE_DRIFT_LEAD - c.root_z
+    let behind = std.f64.hypot(ix, iz) > far && seen_angle(c.mom_x, c.mom_z, ix, iz) > TUNE_DRIFT_BEHIND
+    if !behind {
+        // Where the target will be, seen from where the skid would end.
+        let jx = tx + vx * TUNE_DRIFT_AHEAD - (c.root_x + c.mom_x * TUNE_DRIFT_SKID)
+        let jz = tz + vz * TUNE_DRIFT_AHEAD - (c.root_z + c.mom_z * TUNE_DRIFT_SKID)
+        let corner = std.f64.hypot(vx, vz * ELEV_POW) > TUNE_DRIFT_PTR
+            && c.now_ms - c.corner_ms < TUNE_DRIFT_RECENT * 1000.0
+            && seen_angle(c.mom_x, c.mom_z, vx, vz) > TUNE_DRIFT_ANGLE
+            && std.f64.hypot(jx, jz) > far
+            && seen_angle(c.mom_x, c.mom_z, jx, jz) > TUNE_DRIFT_BEND
+        if !corner { return }
+        ix = vx
+        iz = vz
+    }
+
+    let travel = std.f64.atan2(c.mom_x, c.mom_z)
+    let turn = wrap_angle(std.f64.atan2(ix, iz) - travel)
+    let swung = wrap_angle(c.yaw - travel)
+    // A near U-turn may go either way: keep a swing already under way, else pass through facing the viewer.
+    let side = if std.f64.abs(turn) < 2.6 { sign_f64(turn) }
+        else if std.f64.abs(swung) > 0.35 { sign_f64(swung) }
+        else if std.f64.sin(travel) > 0.0 { -1.0 }
+        else { 1.0 }
+    c.drift_on = true
+    c.drift_side = side
+    c.drift_yaw = wrap_angle(travel + side * clamp_f64(std.f64.abs(turn) * 0.85, 1.05, 1.75))
+    c.drift_vx = c.mom_x
+    c.drift_vz = c.mom_z
+    c.drift_k = 1.0
+    c.drift_dur = clamp_f64(200.0 / speed_e, 0.27, 0.34) / DRIFT_SLIDE_END
+    let len = std.f64.hypot(c.mom_x, c.mom_z)
+    c.skid = SkidFx { dx: c.mom_x / len, dz: c.mom_z / len }
+    c.chase_speed = 0.0
+    c.fleeing = false
+    c.back_accum = 0.0
+    c.turn_dir = 0.0
+    switch_clip(mut c, .Drift, 0.09, 0.0)
+}
+
+/// Hand a drift over to the normal gait. Leftover slide speed bleeds off in `step_kinematics`.
+priv fn leave_drift(mut c: CatController, blend_dur: f64) {
+    switch_clip(mut c, .Idle, blend_dur, 0.0)
+    c.idle_phase = 0.0
+    let run = c.smooth_speed > TUNE_RUN_OFF
+    c.gait = if run { .Run } else if c.smooth_speed > TUNE_WALK_ON { .Walk } else { .Idle }
+    if !(c.gait is .Idle) { c.gait_phase = match_gait_phase(c, run) }
+}
+
+/// Slide velocity along one axis, eased to zero as the root nears the screen edge it slides towards.
+priv fn edge_limited(v: f64, pos: f64, size: f64) -> f64 {
+    if v > 0.0 { std.f64.min(v, 9.0 * std.f64.max(0.0, size - pos)) }
+    else { std.f64.max(v, -9.0 * std.f64.max(0.0, pos)) }
+}
+
+priv fn stop_drift(mut c: CatController) {
+    c.drift_on = false
+    c.drift_k = 0.0
+    c.drift_boost = 0.0
+    c.mom_x = 0.0
+    c.mom_z = 0.0
+    c.aim_x = 0.0
+    c.aim_z = 0.0
+    c.corner_ms = -1e9
+    c.skid = SkidFx {}
+}
+
+priv fn move_skid(mut s: SkidFx, dx: f64, dz: f64) {
+    s.ax += dx
+    s.az += dz
+    s.bx += dx
+    s.bz += dz
+    for i in 0..SKID_PUFFS {
+        s.puff_x[i] += dx
+        s.puff_z[i] += dz
+    }
+}
+
+/// Lay skid streaks and dust under the outer paws while sliding, then let them fade in place.
+priv fn update_skid(mut c: CatController, dt: f64) {
+    let s = c.skid.clone()
+    let sliding = c.clip is .Drift && c.clip_t < DRIFT_SLIDE_END
+    if !sliding && s.amt <= 0.0 { return }
+    for i in 0..s.puff_n { s.puff_age[i] += dt }
+    if sliding {
+        s.amt = std.f64.min(1.0, s.amt + dt / 0.06)
+        s.len += std.f64.hypot(c.drift_vx, c.drift_vz) * c.drift_k * dt
+        let left = c.drift_side < 0.0
+        s.ax = if left { c.foot_fl.x } else { c.foot_fr.x }
+        s.az = if left { c.foot_fl.z } else { c.foot_fr.z }
+        s.bx = if left { c.foot_bl.x } else { c.foot_br.x }
+        s.bz = if left { c.foot_bl.z } else { c.foot_br.z }
+        if s.puff_n < SKID_PUFFS && c.clip_t >= 0.08 + 0.11 * s.puff_n.to_f64() {
+            let front = s.puff_n % 2 == 0
+            s.puff_x[s.puff_n] = if front { s.ax } else { s.bx }
+            s.puff_z[s.puff_n] = if front { s.az } else { s.bz }
+            s.puff_age[s.puff_n] = 0.0
+            s.puff_n += 1
+        }
+    } else {
+        // Linger behind a finished drift, clear out quickly after an interruption.
+        s.amt = std.f64.max(0.0, s.amt - dt / (if c.clip is .Idle | .Drift { 0.32 } else { 0.12 }))
+    }
+    c.skid = move s
+}
+
 priv fn clear_park(mut c: CatController) {
     c.parking = false
     c.parked = false
@@ -915,6 +1088,7 @@ pub fn CatController.set_scale(mut c: CatController, new_scale: f64) {
     c.grab_z += dz
     c.paw_hx += dx
     c.paw_hz += dz
+    move_skid(mut c.skid, dx, dz)
     shift_foot(mut c.foot_fl, dx, dz)
     shift_foot(mut c.foot_fr, dx, dz)
     shift_foot(mut c.foot_bl, dx, dz)
@@ -962,6 +1136,8 @@ pub fn CatController.teleport_monitor(mut c: CatController, x: f64, y: f64, scal
     c.foot_bl.init = false
     c.foot_br.init = false
     c.watch_active = false
+    if c.clip is .Drift { leave_drift(mut c, 0.1) }
+    stop_drift(mut c)
     clear_park(mut c)
     c.standoff = 0.0
 }
@@ -1011,6 +1187,21 @@ pub fn CatController.rebase_monitor(mut c: CatController, abs_x: f64, abs_y: f64
     c.watch_x = (old_ox + c.watch_x * old_s - new_ox) / new_s
     c.watch_z = (old_oy + c.watch_z * old_s * SIN_ELEV - new_oy) / (new_s * SIN_ELEV)
 
+    let sk = c.skid.clone()
+    sk.ax = (old_ox + sk.ax * old_s - new_ox) / new_s
+    sk.az = (old_oy + sk.az * old_s * SIN_ELEV - new_oy) / (new_s * SIN_ELEV)
+    sk.bx = (old_ox + sk.bx * old_s - new_ox) / new_s
+    sk.bz = (old_oy + sk.bz * old_s * SIN_ELEV - new_oy) / (new_s * SIN_ELEV)
+    for i in 0..SKID_PUFFS {
+        sk.puff_x[i] = (old_ox + sk.puff_x[i] * old_s - new_ox) / new_s
+        sk.puff_z[i] = (old_oy + sk.puff_z[i] * old_s * SIN_ELEV - new_oy) / (new_s * SIN_ELEV)
+    }
+    sk.len *= ratio
+    c.skid = move sk
+    c.mom_x *= ratio
+    c.mom_z *= ratio
+    c.drift_vx *= ratio
+    c.drift_vz *= ratio
     c.vel_x *= ratio
     c.vel_z *= ratio
     c.chase_speed *= ratio
@@ -1087,6 +1278,7 @@ pub fn CatController.scroll(mut c: CatController, dx: f64, dy: f64, t_ms: f64) {
 
 priv fn wake_up(mut c: CatController, fast: bool) {
     match c.clip {
+        .Drift => leave_drift(mut c, 0.12)
         .Sit | .Loading | .Roll => {
             switch_clip(mut c, .Idle, 0.17, 0.0)
             c.gait = .Idle
@@ -1129,6 +1321,7 @@ priv fn wake_up(mut c: CatController, fast: bool) {
 }
 
 priv fn queue_paw(mut c: CatController, side: PawSide) {
+    if c.clip is .Drift { leave_drift(mut c, 0.1) }
     if c.clip is .Purr360 {
         switch_clip(mut c, .Idle, 0.12, 0.0)
     }
@@ -1225,7 +1418,9 @@ pub fn CatController.grab(mut c: CatController, height: f64, dx: f64, dy: f64) -
     c.paw_active = false
     c.paw_queue.clear()
     c.quiet_tol = 0.0
-    if !(c.clip is .Idle) {
+    if c.clip is .Drift {
+        leave_drift(mut c, 0.12)
+    } else if !(c.clip is .Idle) {
         switch_clip(mut c, .Idle, 0.16, 0.0)
         c.idle_phase = 0.0
         c.gait = .Idle
@@ -1351,7 +1546,10 @@ priv fn step_kinematics(mut c: CatController, dt: f64, tx: f64, tz: f64, vx: f64
     }
     let jx = ix + lx
     let jz = iz + lz
-    if c.face_active {
+    let drifting = c.clip is .Drift
+    if drifting && c.clip_t < 0.5 {
+        c.desired_yaw = c.drift_yaw
+    } else if c.face_active {
         c.desired_yaw = wrap_angle(c.desired_yaw + clamp_f64(wrap_angle(c.face_to - c.desired_yaw), -c.face_w * dt, c.face_w * dt))
     } else if c.parking {
         c.desired_yaw = wrap_angle(c.desired_yaw + clamp_f64(wrap_angle(c.park_yaw - c.desired_yaw), -TUNE_PARK_TURN * dt, TUNE_PARK_TURN * dt))
@@ -1370,7 +1568,8 @@ priv fn step_kinematics(mut c: CatController, dt: f64, tx: f64, tz: f64, vx: f64
     } else {
         c.turn_dir = if std.f64.abs(w_ang) > 0.6 { sign_f64(w_ang) } else { 0.0 }
     }
-    let acc = TUNE_TURN * TUNE_TURN * w_ang - 2.0 * TUNE_TURN * c.yaw_vel
+    let stiff = if drifting { TUNE_DRIFT_TURN } else { TUNE_TURN }
+    let acc = stiff * stiff * w_ang - 2.0 * stiff * c.yaw_vel
     c.yaw_vel = clamp_f64(c.yaw_vel + acc * dt, -TUNE_TURN_MAX, TUNE_TURN_MAX)
     c.yaw = wrap_angle(c.yaw + c.yaw_vel * dt)
 
@@ -1405,8 +1604,11 @@ priv fn step_kinematics(mut c: CatController, dt: f64, tx: f64, tz: f64, vx: f64
         let v_brake = std.f64.sqrt(2.0 * TUNE_CHASE_DECEL * excess_e)
         let v_curve = std.f64.min(excess_e / TUNE_TOW, TUNE_CHASE_BASE + excess_e * TUNE_CHASE_GAIN)
         let desired_e = std.f64.min(cap_e, std.f64.min(v_brake, v_curve)) * align
+        // A drifting cat only pulls away once its paws bite again, then with a short burst.
+        let accel = TUNE_CHASE_ACCEL * (if drifting { TUNE_DRIFT_BOOST * smoothstep(0.42, 0.7, c.clip_t) }
+            else if c.drift_boost > 0.0 { TUNE_DRIFT_BOOST } else { 1.0 })
         if desired_e > c.chase_speed {
-            c.chase_speed = std.f64.min(desired_e, c.chase_speed + TUNE_CHASE_ACCEL * align * dt)
+            c.chase_speed = std.f64.min(desired_e, c.chase_speed + accel * align * dt)
         } else {
             c.chase_speed = std.f64.max(desired_e, c.chase_speed - TUNE_CHASE_DECEL * dt)
         }
@@ -1419,7 +1621,18 @@ priv fn step_kinematics(mut c: CatController, dt: f64, tx: f64, tz: f64, vx: f64
         c.dash_active = false
     }
 
-    if !c.face_active && !c.dash_active && !c.parking {
+    if c.drift_k > 0.0 {
+        if drifting {
+            c.drift_k = std.f64.max(0.0, 1.0 - std.f64.pow(c.clip_t / DRIFT_SLIDE_END, 1.6))
+        } else {
+            c.drift_k *= std.f64.exp(-dt / 0.04)
+            if c.drift_k < 0.02 { c.drift_k = 0.0 }
+        }
+        c.root_x += edge_limited(c.drift_vx * c.drift_k, c.root_x, c.bound_w / c.scale) * dt
+        c.root_z += edge_limited(c.drift_vz * c.drift_k, c.root_z, c.bound_h / (c.scale * SIN_ELEV)) * dt
+    }
+
+    if !c.face_active && !c.dash_active && !c.parking && !drifting {
         let ix2 = tx - c.root_x
         let iz2 = tz - c.root_z
         let d2 = std.f64.hypot(ix2, iz2)
@@ -1623,7 +1836,7 @@ priv fn quintic_weights(dur: f64, t: f64) -> (f64, f64) {
 }
 
 priv fn apply_secondary_motion(mut c: CatController, mut p: Pose, dt: f64, nvx: f64, nvz: f64, wx: f64, wz: f64) {
-    let is_idle = c.clip is .Idle
+    let is_idle = c.clip is .Idle | .Drift
     let target_w: f64 = if is_idle { 1.0 } else if c.clip is .Sit | .Loading { 0.25 } else { 0.0 }
     c.gaze_w += (target_w - c.gaze_w) * (1.0 - std.f64.exp(-dt / 0.09))
     let sub = dt * 0.25
@@ -1685,7 +1898,13 @@ priv fn apply_secondary_motion(mut c: CatController, mut p: Pose, dt: f64, nvx: 
     let g_ey: f64 = 0.0
     if is_idle && dist > 0.5 * c.facts.reach {
         let rel = wrap_angle(std.f64.atan2(dx, dz) - c.yaw)
-        g_yaw = clamp_f64(rel, -0.85, 0.85) * (if std.f64.abs(rel) > 2.6 { 0.3 } else { 1.0 })
+        let drifting = c.clip is .Drift
+        // Mid-drift keep looking round the inside of the turn, even while the target is still coming
+        // round to that side or lies straight behind.
+        if drifting && c.clip_t < 0.75 {
+            rel = c.drift_side * (if std.f64.abs(rel) > 2.2 { std.f64.abs(rel) } else { std.f64.max(0.45, rel * c.drift_side) })
+        }
+        g_yaw = clamp_f64(rel, -0.85, 0.85) * (if std.f64.abs(rel) > 2.6 && !drifting { 0.3 } else { 1.0 })
         g_ex = clamp_f64(rel * 1.4, -1.0, 1.0)
         g_ey = -clamp_f64((c.facts.reach - dist) / c.facts.reach, 0.0, 0.6) - (if c.paw_active { 0.35 } else { 0.0 })
     }
@@ -2092,6 +2311,14 @@ pub fn CatController.update(mut c: CatController, dt_in: f64, t_ms: f64) -> CatU
                 c.quiet_s = TUNE_SIT_AFTER
             }
         }
+        .Drift => {
+            c.clip_t += dt / c.drift_dur
+            c.quiet_s = 0.0
+            if c.clip_t >= 1.0 {
+                leave_drift(mut c, 0.13)
+                c.drift_boost = 0.22
+            }
+        }
         .Roll => {
             c.quiet_s = 0.0
             let target_v = if rolling_input {
@@ -2232,6 +2459,16 @@ pub fn CatController.update(mut c: CatController, dt_in: f64, t_ms: f64) -> CatU
         c.desired_yaw = c.yaw
     }
 
+    c.drift_boost = std.f64.max(0.0, c.drift_boost - dt)
+    if c.drift_on && !(c.clip is .Drift) {
+        c.drift_on = false
+        c.drift_cd_ms = c.now_ms + TUNE_DRIFT_COOLDOWN * 1000.0
+    }
+    if std.f64.hypot(nvx, nvz * ELEV_POW) > 200.0 && seen_angle(c.aim_x, c.aim_z, nvx, nvz) > TUNE_DRIFT_CORNER {
+        c.corner_ms = c.now_ms
+    }
+    if !drift_blocked(c, rolling_input) { try_start_drift(mut c, fx, fz, nvx, nvz) }
+
     if !(c.clip is .SpinFall) && !is_rest_clip(c.clip) && !is_ambient_clip(c.clip) && !(c.clip is .Wake && c.clip_full_wake) && !c.parked {
         let steps_f = std.f64.max(1.0, std.f64.ceil(dt / 0.006))
         let steps = steps_f.to_i32()
@@ -2250,8 +2487,14 @@ pub fn CatController.update(mut c: CatController, dt_in: f64, t_ms: f64) -> CatU
         c.vel_x = 0.0
         c.vel_z = 0.0
         c.chase_speed = 0.0
+        c.drift_k = 0.0
         c.yaw_vel *= std.f64.exp(-dt / 0.05)
     }
+    let mom_a = 1.0 - std.f64.exp(-dt / TUNE_DRIFT_MEMORY)
+    c.aim_x += (nvx - c.aim_x) * mom_a
+    c.aim_z += (nvz - c.aim_z) * mom_a
+    c.mom_x += (c.vel_x - c.mom_x) * mom_a
+    c.mom_z += (c.vel_z - c.mom_z) * mom_a
     c.prev_target_x = fx
     c.prev_target_z = fz
 
@@ -2391,7 +2634,8 @@ pub fn CatController.update(mut c: CatController, dt_in: f64, t_ms: f64) -> CatU
         }
     } else {
         let u = if c.clip.is_loop() { frac(c.clip_t) } else { clamp_f64(c.clip_t, 0.0, 1.0) }
-        c.bank.eval(c.clip, u, c.yaw)
+        let p_c = c.bank.eval(c.clip, u, c.yaw)
+        if c.clip is .Drift && c.drift_side < 0.0 { p_c.mirror() } else { p_c }
     }
 
     // Apply paw swat overlay.
@@ -2596,6 +2840,11 @@ pub fn CatController.update(mut c: CatController, dt_in: f64, t_ms: f64) -> CatU
     }
     solve_feet(mut c, mut pose, dt, lift)
     pose.root.yaw += c.yaw
+    update_skid(mut c, dt)
+    if c.skid.amt > 0.0 {
+        pose.skid = c.skid.clone()
+        move_skid(mut pose.skid, -c.root_x, -c.root_z)
+    }
 
     CatUpdate {
         pose: move pose

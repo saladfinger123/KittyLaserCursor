@@ -51,7 +51,7 @@ priv fn write_optional_report(args: [str], text: str) -> bool needs { std.sys.Fs
 }
 
 priv fn run_check_update_cli(args: [str]) -> u8 needs { Win32, std.sys.Fs } {
-    let arch = if Win32.arch_is_arm64() != 0 { "arm64" } else { "x64" }
+    let arch = current_release_arch(Win32.arch_is_arm64() != 0)
     let api_url = "https://api.github.com/repos/$UPDATE_REPO_OWNER/$UPDATE_REPO_NAME/releases/latest"
     let buf = Vec.filled<u8>(262144u64, 0u8)
     let got = Win32.http_get_sync(api_url, mut buf.view_of_mut())

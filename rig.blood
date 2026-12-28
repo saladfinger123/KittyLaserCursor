@@ -2877,6 +2877,112 @@ priv fn draw_impact_burst(canvas: u64, amt: f64, foot: Vec3, wide: bool, ang_bas
     Win32.d2d_stroke(canvas, 0x2B2B2B, 1.0, 2.0)
 }
 
+@derive(Copy)
+pub struct SkidStreak {
+    /// Broad leading end, pointed trailing end, half width of the broad end.
+    pub x0: f64 = 0.0
+    pub y0: f64 = 0.0
+    pub x1: f64 = 0.0
+    pub y1: f64 = 0.0
+    pub hw: f64 = 0.0
+}
+
+@derive(Copy)
+pub struct SkidPuff {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub r: f64 = 0.0
+}
+
+pub struct SkidLayout {
+    pub streaks: [SkidStreak; 2] = [SkidStreak {}; 2]
+    pub puffs: [SkidPuff; 5] = [SkidPuff {}; 5]
+}
+
+/// Skid effects stay inside this box (rig units around the root), clear of the `cat_window` edges.
+const SKID_SIDE: f64 = 112.0
+const SKID_UP: f64 = 120.0
+const SKID_DOWN: f64 = 68.0
+/// Widest sticker border around a streak or puff, and the outer extent of a puff in radii.
+const SKID_HALO: f64 = 2.2
+const PUFF_SPAN: f64 = 1.75
+const SKID_LEN: f64 = 58.0
+
+/// 1 well inside the skid box, easing to 0 where something reaching `pad` out would touch its edge.
+priv fn skid_room(x: f64, y: f64, pad: f64) -> f64 {
+    let edge = std.f64.max(std.f64.abs(x) / (SKID_SIDE - pad), if y > 0.0 { y / (SKID_DOWN - pad) } else { -y / (SKID_UP - pad) })
+    1.0 - smoothstep(0.78, 1.0, edge)
+}
+
+/// Screen-space geometry (rig units) of the drift streaks and puffs. Shapes shrink away rather than turn
+/// transparent, which keeps the flat sticker look; zero size means not drawn.
+pub fn skid_layout(s: SkidFx) -> SkidLayout {
+    let out = SkidLayout {}
+    if s.amt <= 0.01 { return out }
+    for i in 0u64..2 {
+        let x0 = if i == 0 { s.ax } else { s.bx }
+        let y0 = (if i == 0 { s.az } else { s.bz }) * SIN_ELEV
+        let pad = SKID_HALO + 2.5
+        // Clamp ground-plane length before 2.5D foreshortening so vertical/diagonal streaks
+        // match the floor perspective instead of projecting 2.6x too long in screen Y.
+        let wlen = std.f64.min(s.len, SKID_LEN)
+        let dx = -s.dx * wlen
+        let dy = -s.dz * wlen * SIN_ELEV
+        let len = std.f64.hypot(dx, dy)
+        let hw = 2.5 * s.amt * skid_room(x0, y0, pad)
+        if len < 4.0 || hw < 0.25 { continue }
+        let reach = len * smoothstep(0.0, 0.6, s.amt)
+        dx /= len
+        dy /= len
+        if dx > 1e-6 { reach = std.f64.min(reach, (SKID_SIDE - pad - x0) / dx) }
+        if dx < -1e-6 { reach = std.f64.min(reach, (-(SKID_SIDE - pad) - x0) / dx) }
+        if dy > 1e-6 { reach = std.f64.min(reach, (SKID_DOWN - pad - y0) / dy) }
+        if dy < -1e-6 { reach = std.f64.min(reach, (-(SKID_UP - pad) - y0) / dy) }
+        if reach < 4.0 { continue }
+        out.streaks[i] = SkidStreak { x0, y0, x1: x0 + dx * reach, y1: y0 + dy * reach, hw }
+    }
+    for i in 0..s.puff_n {
+        let u = clamp_f64(s.puff_age[i] / 0.4, 0.0, 1.0)
+        let r = (if i % 2 == 0 { 6.2 } else { 5.0 }) * smoothstep(-0.25, 0.4, u) * (1.0 - smoothstep(0.5, 1.0, u)) * std.f64.min(1.0, s.amt * 2.0)
+        let x = s.puff_x[i] + s.dx * 9.0 * u
+        let y = (s.puff_z[i] + s.dz * 9.0 * u) * SIN_ELEV - 2.0 - 7.0 * u
+        out.puffs[i] = SkidPuff { x, y, r: r * skid_room(x, y, r * PUFF_SPAN + SKID_HALO) }
+    }
+    out
+}
+
+priv fn draw_skid(canvas: u64, s: SkidFx, is_front: bool) needs { Win32 } {
+    if s.amt <= 0.01 { return }
+    let g = skid_layout(s)
+    if !is_front {
+        for i in 0u64..2 {
+            let k = g.streaks[i]
+            if k.hw <= 0.0 { continue }
+            let lx = k.x1 - k.x0
+            let ly = k.y1 - k.y0
+            let l = std.f64.max(1e-6, std.f64.hypot(lx, ly))
+            let nx = -ly / l * k.hw
+            let ny = lx / l * k.hw
+            Win32.d2d_path_begin(canvas)
+            Win32.d2d_polygon(canvas, [k.x0 + nx, k.y0 + ny, k.x1, k.y1, k.x0 - nx, k.y0 - ny])
+            Win32.d2d_stroke(canvas, COL_STICKER, 1.0, 2.0 * SKID_HALO)
+            Win32.d2d_fill(canvas, 0x4A4A4A, 1.0, 0)
+        }
+    }
+    // Dust nearer the viewer than the paws overlaps the cat, the rest billows out behind it.
+    for i in 0..SKID_PUFFS {
+        let p = g.puffs[i]
+        if p.r < 0.4 || (p.y > 4.0) != is_front { continue }
+        Win32.d2d_path_begin(canvas)
+        Win32.d2d_ellipse(canvas, p.x - 0.75 * p.r, p.y + 0.15 * p.r, 0.7 * p.r, 0.62 * p.r)
+        Win32.d2d_ellipse(canvas, p.x + 0.8 * p.r, p.y + 0.2 * p.r, 0.62 * p.r, 0.55 * p.r)
+        Win32.d2d_ellipse(canvas, p.x, p.y - 0.2 * p.r, 0.9 * p.r, 0.85 * p.r)
+        Win32.d2d_stroke(canvas, COL_STICKER, 1.0, 2.0 * SKID_HALO)
+        Win32.d2d_stroke(canvas, 0x6E6A64, 1.0, 2.0)
+        Win32.d2d_fill(canvas, 0xE9E4DA, 1.0, 0)
+    }
+}
+
 priv fn draw_fx(canvas: u64, sk: Skeleton, p: Pose, is_front: bool) needs { Win32 } {
     let fx = p.fx
     if !(fx.zzz > 0.01 || fx.hearts > 0.01 || fx.stars > 0.01 || fx.impact_l > 0.01 || fx.impact_r > 0.01 || fx.purr > 0.01 || fx.meow > 0.01) {
@@ -3049,6 +3155,7 @@ pub fn RigRenderer.draw(
     Win32.d2d_scale(canvas, scale, scale)
 
     draw_shadow(mut rg, canvas, p, hi)
+    draw_skid(canvas, p.skid, false)
     draw_fx(canvas, sk, p, false)
     draw_keyboard(canvas, sk, rg.keyboard_alpha)
 
@@ -3103,6 +3210,7 @@ pub fn RigRenderer.draw(
     draw_rim(mut rg, canvas, scale, sk, style)
 
     // Front FX (stars, Zzz, hearts, meow bubble, paw impacts).
+    draw_skid(canvas, p.skid, true)
     draw_fx(canvas, sk, p, true)
 
     Win32.d2d_restore(canvas)

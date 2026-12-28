@@ -269,6 +269,14 @@ pub fn parse_preferences(text: str) -> Preferences {
 }
 
 priv fn prefs_dir() -> Option<str> needs { std.sys.Env } {
+    if std.os.macos() {
+        if std.sys.Env.var("HOME") is .Some(home) {
+            if !home.is_empty() {
+                return .Some(std.path.join(home, "Library/Application Support/KittyLaserCursor"))
+            }
+        }
+        return .None
+    }
     if std.sys.Env.var("LOCALAPPDATA") is .Some(base) {
         if !base.is_empty() {
             return .Some(std.path.join(base, "KittyLaserCursor"))
@@ -278,6 +286,9 @@ priv fn prefs_dir() -> Option<str> needs { std.sys.Env } {
 }
 
 priv fn legacy_prefs_dir() -> Option<str> needs { std.sys.Env } {
+    if std.os.macos() {
+        return .None
+    }
     if std.sys.Env.var("LOCALAPPDATA") is .Some(base) {
         if !base.is_empty() {
             return .Some(std.path.join(base, "CatCursor"))

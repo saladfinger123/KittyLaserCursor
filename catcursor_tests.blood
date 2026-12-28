@@ -194,10 +194,10 @@ test "fixed decimal formatters" {
 
 priv fn all_coats() -> [Coat; 7] { [.Black, .Orange, .Calico, .Ragdoll, .Silver, .Golden, .Siamese] }
 
-priv fn all_clips() -> [ClipId; 17] {
+priv fn all_clips() -> [ClipId; 18] {
     [
         .Idle, .Walk, .Run, .Sit, .Loading, .Typing, .LieDown, .Sleep, .Wake,
-        .PawLeft, .PawRight, .PawBoth, .SpinFall, .Purr360, .Stretch, .Meow, .Roll
+        .PawLeft, .PawRight, .PawBoth, .SpinFall, .Purr360, .Stretch, .Meow, .Roll, .Drift
     ]
 }
 
@@ -256,36 +256,44 @@ test "clip evaluation and pose lerp do not touch the heap" {
     assert std.f64.abs(m.head.y - (a.head.y + b.head.y) * 0.5) < 1e-9
 }
 
+/// Gap in pixels between the sticker halo of one posed cat and the window edge.
+priv fn pose_halo_gap(mut rg: RigRenderer, p: Pose, coat: Coat, scale: f64) -> f64 {
+    let win = cat_window(scale)
+    let hi = scale > 3.0
+    let step: u64 = if hi { 1 } else { 2 }
+    let sk = solve_breed_skeleton(p, body_shape(coat))
+    build_ellipsoids(mut rg, mut sk, p, hi)
+    assert rg.count < MAX_ELLIPSOIDS
+    project_supports(mut rg, step)
+    build_sdf_fields(mut rg, scale, step, sk, p)
+    trace_silhouette(mut rg, OUTLINE_ISO, 6)
+    assert rg.contours.ends.len() >= 1
+    let room: f64 = 1e9
+    let j: u64 = 0
+    while j < rg.contours.pts.len() {
+        let x = rg.contours.pts[j] * scale + win.anchor_x.to_f64()
+        let y = rg.contours.pts[j + 1] * scale + win.anchor_y.to_f64()
+        room = std.f64.min(room, std.f64.min(std.f64.min(x, win.w.to_f64() - x), std.f64.min(y, win.h.to_f64() - y)))
+        j += 2
+    }
+    room
+}
+
 /// Smallest gap in pixels between the sticker halo and the window edge, over every clip and heading at
 /// several phases, measured through the same geometry path as `RigRenderer.draw`.
 priv fn min_halo_gap(mut rg: RigRenderer, bank: ClipBank, coat: Coat, scale: f64) -> f64 {
     let clips = all_clips()
-    let win = cat_window(scale)
     let hi = scale > 3.0
-    let step: u64 = if hi { 1 } else { 2 }
     // The fine grid above 3x costs several times more per pose, so it samples one phase per heading.
     let phases: u64 = if hi { 1 } else { 3 }
     let room: f64 = 1e9
-    for i in 0u64..17 {
+    for i in 0u64..18 {
         for k in 0u64..8 {
             for ph in 0u64..phases {
                 let yaw = k.to_f64() * std.f64.TAU / 8.0
                 let p = bank.eval(clips[i], (ph.to_f64() + k.to_f64() / 8.0) / phases.to_f64(), yaw)
                 p.root.yaw += yaw
-                let sk = solve_breed_skeleton(p, body_shape(coat))
-                build_ellipsoids(mut rg, mut sk, p, hi)
-                assert rg.count < MAX_ELLIPSOIDS
-                project_supports(mut rg, step)
-                build_sdf_fields(mut rg, scale, step, sk, p)
-                trace_silhouette(mut rg, OUTLINE_ISO, 6)
-                assert rg.contours.ends.len() >= 1
-                let j: u64 = 0
-                while j < rg.contours.pts.len() {
-                    let x = rg.contours.pts[j] * scale + win.anchor_x.to_f64()
-                    let y = rg.contours.pts[j + 1] * scale + win.anchor_y.to_f64()
-                    room = std.f64.min(room, std.f64.min(std.f64.min(x, win.w.to_f64() - x), std.f64.min(y, win.h.to_f64() - y)))
-                    j += 2
-                }
+                room = std.f64.min(room, pose_halo_gap(mut rg, p, coat, scale))
             }
         }
     }
@@ -472,6 +480,10 @@ test "github release json selection by architecture and checksum parsing" {
     // Draft/prerelease must be ignored.
     let pre = "{\"tag_name\":\"v2.2.0\",\"draft\":false,\"prerelease\":true,\"assets\":[{\"name\":\"KittyLaserCursor-2.2.0-Setup-arm64.exe\",\"browser_download_url\":\"https://github.com/saladfinger123/KittyLaserCursor/releases/download/v2.2.0/KittyLaserCursor-2.2.0-Setup-arm64.exe\"}]}"
     assert parse_github_release(pre, "arm64").is_none()
+
+    let mac_sample = "{\"tag_name\":\"v2.4.0\",\"html_url\":\"https://github.com/saladfinger123/KittyLaserCursor/releases/tag/v2.4.0\",\"body\":\"macOS release\",\"draft\":false,\"prerelease\":false,\"assets\":[{\"name\":\"KittyLaserCursor-2.4.0-Setup-arm64.exe\",\"browser_download_url\":\"https://github.com/saladfinger123/KittyLaserCursor/releases/download/v2.4.0/KittyLaserCursor-2.4.0-Setup-arm64.exe\"},{\"name\":\"KittyLaserCursor-2.4.0-macOS-arm64.dmg\",\"browser_download_url\":\"https://github.com/saladfinger123/KittyLaserCursor/releases/download/v2.4.0/KittyLaserCursor-2.4.0-macOS-arm64.dmg\"},{\"name\":\"SHA256SUMS.txt\",\"browser_download_url\":\"https://github.com/saladfinger123/KittyLaserCursor/releases/download/v2.4.0/SHA256SUMS.txt\"}]}"
+    let r_mac = parse_github_release(mac_sample, "macos-arm64")
+    assert r_mac is .Some(mac_info) && mac_info.asset_name == "KittyLaserCursor-2.4.0-macOS-arm64.dmg"
 
     let sums = "EA9A2B7B7734EBFB168ED1AC30A84CE8FA608082EA868EC50D54CF590A6AA881  KittyLaserCursor-2.1.0-Setup-arm64.exe\nd072f0b029a75ad266e92512ecb5a0b03041cc4005a5f01e35b8002eb1611611 *KittyLaserCursor-2.1.0-Setup-x64.exe\n"
     let h_arm = find_expected_sha256(sums, "KittyLaserCursor-2.1.0-Setup-arm64.exe")
@@ -687,12 +699,12 @@ test "all 7 coats patch fields are NaN-free, bounded, and zero-alloc after warmu
     let clips = all_clips()
     let shapes: [CoatShape; 24] = [CoatShape {}; 24]
 
-    // Warmup across all 7 coats x 17 clips so SDF/contour buffers reach peak capacity.
+    // Warmup across all 7 coats x 18 clips so SDF/contour buffers reach peak capacity.
     for pass in 0i32..2 {
         let h0 = std.perf.heap_allocs()
         for ci in 0u64..7 {
             let coat = coats[ci]
-            for ki in 0u64..17 {
+            for ki in 0u64..18 {
                 let p = bank.eval(clips[ki], 0.35, -0.7)
                 let sk = solve_breed_skeleton(p, body_shape(coat))
                 let ns = build_coat_shapes(coat, sk, mut shapes)
@@ -970,4 +982,353 @@ test "v2.2 idle parking: deadzone power-save, jitter resilience, fast click, top
         y5.step(dt)
     }
     assert std.perf.heap_allocs() - h0 == 0
+}
+
+/// Drives a controller at 60 Hz with a pointer that eases from waypoint to waypoint.
+priv struct Course {
+    c: CatController
+    t: f64
+    x: f64
+    y: f64
+    starts: i32
+    last_start: f64
+    min_gap: f64
+}
+
+priv fn course(x: f64, y: f64, scale: f64) -> Course {
+    let c = CatController.new(x, y, scale)
+    // Roomy bounds so the course is the same at every render scale.
+    c.set_bounds(0.0, 0.0, 12000.0, 9000.0)
+    Course { c: move c, t: 0.0, x, y, starts: 0, last_start: -1e9, min_gap: 1e9 }
+}
+
+priv fn tick(mut k: Course) -> CatUpdate {
+    let was = k.c.drift_on
+    k.t += 1.0 / 60.0
+    k.c.pointer_move(k.x, k.y, k.t * 1000.0)
+    let u = k.c.update(1.0 / 60.0, k.t * 1000.0)
+    if k.c.drift_on && !was {
+        k.starts += 1
+        k.min_gap = std.f64.min(k.min_gap, k.t - k.last_start)
+        k.last_start = k.t
+    }
+    u
+}
+
+priv fn go(mut k: Course, x: f64, y: f64, secs: f64) {
+    let x0 = k.x
+    let y0 = k.y
+    let n = std.f64.round(secs * 60.0).to_i32()
+    for i in 1i32..=n {
+        let w = smoothstep(0.0, 1.0, i.to_f64() / n.to_f64())
+        k.x = mix(x0, x, w)
+        k.y = mix(y0, y, w)
+        let _ = tick(mut k)
+    }
+}
+
+/// Fast run along `heading` (screen angle), then a sharp turn by `turn`; stops on the frame the drift starts.
+priv fn run_into_drift(heading: f64, turn: f64, scale: f64) -> Course {
+    let k = course(5000.0, 4000.0, scale)
+    let s = scale / 0.78
+    go(mut k, k.x + 900.0 * s * std.f64.cos(heading), k.y + 900.0 * s * std.f64.sin(heading), 0.55)
+    let x0 = k.x
+    let y0 = k.y
+    let f: i32 = 0
+    while !k.c.drift_on && f < 40 {
+        f += 1
+        let w = std.f64.min(1.0, f.to_f64() / 17.0)
+        k.x = x0 + 800.0 * s * w * std.f64.cos(heading + turn)
+        k.y = y0 + 800.0 * s * w * std.f64.sin(heading + turn)
+        let _ = tick(mut k)
+    }
+    assert k.c.drift_on && k.c.clip is .Drift
+    k
+}
+
+test "fast sharp turns drift: slide on, brake, swing round, sprint back to the target" {
+    let turns: [f64; 6] = [90.0, -90.0, 130.0, -130.0, 160.0, 180.0]
+    for i in 0u64..6 {
+        let k = run_into_drift(0.0, turns[i] * DEG, 0.78)
+        let x0 = k.c.root_x
+        let travel = std.f64.HALF_PI
+        let v0 = k.c.vel_x
+        let max_slip: f64 = 0.0
+        let slide_v = v0
+        let saw_run = false
+        while k.c.clip is .Drift {
+            if k.c.clip_t < DRIFT_SLIDE_END * 0.9 {
+                // Still carried along the old course and braking all the way.
+                assert k.c.vel_x > 0.0 && k.c.vel_x < slide_v + 40.0
+                slide_v = k.c.vel_x
+                // Eyes are on the new target well before the paws let go.
+                if k.c.clip_t > 0.25 { assert k.c.gaze_ex * k.c.drift_side > 0.3 }
+            }
+            max_slip = std.f64.max(max_slip, std.f64.abs(wrap_angle(k.c.yaw - travel)))
+            let _ = tick(mut k)
+        }
+        assert k.c.root_x - x0 > 40.0
+        assert slide_v < 0.45 * v0
+        assert max_slip > 0.9
+        for _ in 0i32..150 {
+            let _ = tick(mut k)
+            if k.c.gait is .Run { saw_run = true }
+        }
+        assert saw_run && k.starts == 1
+        let gap = std.f64.hypot(k.x / 0.78 - k.c.root_x, k.y / (0.78 * SIN_ELEV) - k.c.root_z)
+        assert gap < TUNE_PARK_R + 15.0
+        assert k.c.drift_k == 0.0 && k.c.skid.amt == 0.0
+    }
+}
+
+test "gentle bends, slow reversals, circles and plain flicks do not drift" {
+    // Fast bends up to 45 degrees.
+    let bends: [f64; 4] = [20.0, -30.0, 45.0, -45.0]
+    for i in 0u64..4 {
+        let k = course(3000.0, 3000.0, 0.78)
+        go(mut k, 4000.0, 3000.0, 0.6)
+        go(mut k, 4000.0 + 700.0 * std.f64.cos(bends[i] * DEG), 3000.0 + 700.0 * std.f64.sin(bends[i] * DEG), 0.4)
+        go(mut k, k.x, k.y, 1.0)
+        assert k.starts == 0
+    }
+    // Slow back and forth, including right angles.
+    let s = course(3000.0, 3000.0, 0.78)
+    go(mut s, 3300.0, 3000.0, 1.4)
+    go(mut s, 3000.0, 3000.0, 1.4)
+    go(mut s, 3000.0, 3250.0, 1.4)
+    go(mut s, 3300.0, 3250.0, 1.4)
+    assert s.starts == 0
+    // One smooth lap per second. A big fast lap may ask for one real hairpin while the cat catches up,
+    // but steady circling must not keep it drifting.
+    let radii: [f64; 2] = [120.0, 320.0]
+    for i in 0u64..2 {
+        let k = course(3000.0 + radii[i], 3000.0, 0.78)
+        for f in 0i32..300 {
+            let a = f.to_f64() / 60.0 * std.f64.TAU
+            k.x = 3000.0 + radii[i] * std.f64.cos(a)
+            k.y = 3000.0 + radii[i] * std.f64.sin(a)
+            let _ = tick(mut k)
+        }
+        assert k.starts <= i.to_i32()
+    }
+    // A flick that overshoots and corrects by 80 px while the cat is still far behind.
+    let f = course(3000.0, 3000.0, 0.78)
+    go(mut f, 4100.0, 3000.0, 0.3)
+    go(mut f, 4020.0, 3000.0, 0.08)
+    go(mut f, 4020.0, 3000.0, 1.2)
+    assert f.starts == 0
+    // Hard shaking on the spot dizzies the cat and never drifts.
+    let h = course(3000.0, 3000.0, 0.78)
+    let spun = false
+    for i in 0i32..12 {
+        go(mut h, if (i & 1) == 0 { 3140.0 } else { 3000.0 }, 3000.0, 0.07)
+        if h.c.clip is .SpinFall { spun = true }
+    }
+    assert spun && h.starts == 0
+}
+
+test "drift cooldown spaces out repeated zigzags" {
+    let k = course(3000.0, 3000.0, 0.78)
+    for i in 0i32..10 { go(mut k, if (i & 1) == 0 { 4000.0 } else { 3000.0 }, 3000.0 + 40.0 * i.to_f64(), 0.65) }
+    assert k.starts >= 2
+    assert k.min_gap >= TUNE_DRIFT_COOLDOWN + 0.27
+}
+
+test "drift yields at once to clicks, wheel, shake, petting, yarn and teleport" {
+    for mode in 0i32..7 {
+        for early in 0i32..2 {
+            let k = run_into_drift(0.0, 2.6, 0.78)
+            for _ in 0i32..(if early == 0 { 3 } else { 12 }) { let _ = tick(mut k) }
+            assert k.c.clip is .Drift
+            let t_ms = k.t * 1000.0
+            match mode {
+                0 => k.c.press(.Left, k.x, k.y, t_ms)
+                1 => k.c.press(.Both, k.x, k.y, t_ms)
+                2 => k.c.scroll(0.0, 360.0, t_ms)
+                3 => { k.c.pending_shake = .Some(.SpinFall) }
+                4 => { k.c.pending_shake = .Some(.Purr360) }
+                5 => { assert k.c.grab(20.0, 11.0, 11.0) }
+                _ => k.c.teleport_monitor(k.x, k.y, 0.78, 0.0, 0.0, 12000.0, 9000.0)
+            }
+            let x0 = k.c.root_x
+            let u = tick(mut k)
+            assert !(u.active_clip is .Drift) && !k.c.drift_on
+            if mode == 2 { assert u.active_clip is .Roll }
+            if mode == 3 { assert u.active_clip is .SpinFall && k.c.drift_k == 0.0 }
+            if mode == 4 { assert u.active_clip is .Purr360 }
+            // No jump on the hand-over, no lingering effects, no immediate second drift.
+            assert std.f64.abs(k.c.root_x - x0) < 30.0
+            let hit = false
+            for f in 0i32..140 {
+                let prev = k.c.q_cur.clone()
+                let _ = tick(mut k)
+                if k.c.paw_hit { hit = true }
+                assert !(k.c.clip is .Drift)
+                // Body, head and tail channels stay continuous (legs step on purpose).
+                for ch in 8u64..26 {
+                    assert std.f64.abs(k.c.q_cur[ch] - prev[ch]) < 14.0
+                }
+                if f >= 22 { assert k.c.skid.amt == 0.0 }
+            }
+            assert k.c.drift_k == 0.0
+            if mode <= 1 { assert hit }
+        }
+    }
+}
+
+test "drift pose and root motion stay continuous at 60, 30 and uneven frame times" {
+    for mode in 0i32..3 {
+        for i in 0u64..8 {
+            let k = run_into_drift(i.to_f64() * std.f64.TAU / 8.0, if i % 2 == 0 { 2.2 } else { -1.6 }, 0.78)
+            let prev = k.c.q_cur.clone()
+            let px = k.c.root_x
+            let pz = k.c.root_z
+            for f in 0i32..50 {
+                let dt = if mode == 0 { 1.0 / 60.0 } else if mode == 1 { 1.0 / 30.0 } else if f % 3 == 0 { 0.045 } else { 0.012 }
+                k.t += dt
+                let u = k.c.update(dt, k.t * 1000.0)
+                for ch in 0..CHANNEL_COUNT {
+                    let v = k.c.q_cur[ch]
+                    assert !v.is_nan() && std.f64.abs(v) < 400.0
+                    // Body positions in units and angles in radians; both well under a visible snap.
+                    if ch >= 8 && ch < 26 { assert std.f64.abs(v - prev[ch]) < 11.0 * (dt * 60.0 + 0.5) }
+                    prev[ch] = v
+                }
+                assert !u.x.is_nan() && !u.y.is_nan()
+                assert !u.pose.leg_fl.x.is_nan() && !u.pose.head.yaw.is_nan() && !u.pose.eyes.look_x.is_nan()
+                assert std.f64.hypot(k.c.root_x - px, (k.c.root_z - pz) * ELEV_POW) < TUNE_CHASE_MAX * 1.2 * dt
+                px = k.c.root_x
+                pz = k.c.root_z
+            }
+        }
+    }
+}
+
+test "drift near a screen edge does not slide off screen" {
+    let k = course(700.0, 500.0, 0.78)
+    k.c.set_bounds(0.0, 0.0, 1920.0, 1080.0)
+    go(mut k, 1900.0, 500.0, 0.6)
+    let w = 1920.0 / 0.78
+    for _ in 0i32..90 {
+        k.x = std.f64.max(400.0, k.x - 45.0)
+        let _ = tick(mut k)
+        if k.c.drift_on { assert k.c.root_x <= w + 1.0 }
+    }
+    assert k.starts == 1
+}
+
+/// Every shape of the skid effects, including its sticker border, inside the cat window.
+priv fn assert_skid_fits(s: SkidFx, scale: f64) -> bool {
+    let win = cat_window(scale)
+    let g = skid_layout(s)
+    let left = -win.anchor_x.to_f64() / scale + 1.0
+    let up = -win.anchor_y.to_f64() / scale + 1.0
+    let down = (win.h - win.anchor_y).to_f64() / scale - 1.0
+    let any = false
+    for i in 0u64..2 {
+        let k = g.streaks[i]
+        if k.hw <= 0.0 { continue }
+        any = true
+        let m = k.hw + SKID_HALO
+        assert std.f64.min(k.x0, k.x1) - m > left && std.f64.max(k.x0, k.x1) + m < -left
+        assert std.f64.min(k.y0, k.y1) - m > up && std.f64.max(k.y0, k.y1) + m < down
+    }
+    for i in 0..SKID_PUFFS {
+        let p = g.puffs[i]
+        if p.r <= 0.0 { continue }
+        any = true
+        let m = p.r * PUFF_SPAN + SKID_HALO
+        assert p.x - m > left && p.x + m < -left && p.y - m > up && p.y + m < down
+    }
+    any
+}
+
+priv fn assert_drift_fits(coat: Coat) {
+    let rg = RigRenderer.new()
+    let scales: [f64; 6] = [0.55, 0.78, 1.16, 1.56, 2.32, 3.48]
+    for si in 0u64..6 {
+        for h in 0u64..8 {
+            let k = run_into_drift(h.to_f64() * std.f64.TAU / 8.0, if (h + si) % 2 == 0 { 2.7 } else { -1.6 }, scales[si])
+            let seen: i32 = 0
+            for f in 0u64..52 {
+                let u = tick(mut k)
+                if assert_skid_fits(u.pose.skid, scales[si]) { seen += 1 }
+                // Outline tracing is the slow part, so stagger sampled frames over headings.
+                let every: u64 = if si == 5 { 12 } else { 6 }
+                if f < 36 && (f + h) % every == 0 { assert pose_halo_gap(mut rg, u.pose, coat, scales[si]) > 1.0 }
+            }
+            assert seen > 20
+            assert k.c.skid.amt == 0.0
+        }
+    }
+}
+
+test "live drift and its effects stay inside the cat window: shorthair" { assert_drift_fits(.Black) }
+test "live drift and its effects stay inside the cat window: longhair" { assert_drift_fits(.Ragdoll) }
+test "live drift and its effects stay inside the cat window: siamese" { assert_drift_fits(.Siamese) }
+
+/// Two out-and-back sprints with the full geometry path for one coat; returns the number of drifts.
+priv fn drift_lap(mut k: Course, mut rg: RigRenderer, coat: Coat) -> i32 {
+    let shapes: [CoatShape; 24] = [CoatShape {}; 24]
+    let before = k.starts
+    for f in 0i32..240 {
+        let u = f.to_f64() / 60.0
+        k.x = 3000.0 + 900.0 * (smoothstep(0.0, 0.6, u) - smoothstep(0.6, 0.95, u) + smoothstep(2.0, 2.6, u) - smoothstep(2.6, 2.95, u))
+        let p = tick(mut k).pose
+        let _ = skid_layout(p.skid)
+        let sk = solve_breed_skeleton(p, body_shape(coat))
+        let _ = build_coat_shapes(coat, sk, mut shapes)
+        build_ellipsoids(mut rg, mut sk, p, false)
+        project_supports(mut rg, 2)
+        build_sdf_fields(mut rg, 0.78, 2, sk, p)
+        trace_silhouette(mut rg, OUTLINE_ISO, 6)
+        if !(coat is .Black | .Orange) { let _ = eval_coat_patches(mut rg, sk, coat) }
+    }
+    k.starts - before
+}
+
+test "warm drift laps do not touch the heap for any coat" {
+    let coats = all_coats()
+    let k = course(3000.0, 3000.0, 0.78)
+    let rg = RigRenderer.new()
+    for ci in 0u64..7 { assert drift_lap(mut k, mut rg, coats[ci]) >= 1 }
+    let h0 = std.perf.heap_allocs()
+    let n: i32 = 0
+    for ci in 0u64..7 { n += drift_lap(mut k, mut rg, coats[ci]) }
+    assert std.perf.heap_allocs() - h0 == 0
+    assert n >= 7
+}
+
+test "drift while dragging yarn, then settle into low-power sleep" {
+    let k = course(3000.0, 3000.0, 0.78)
+    let _ = k.c.grab(20.0, 11.0, 11.0)
+    go(mut k, 4000.0, 3000.0, 0.6)
+    go(mut k, 3000.0, 3000.0, 0.35)
+    assert k.starts == 1 && k.c.grab_active
+    go(mut k, k.x, k.y, 1.2)
+    assert k.c.grip_latched
+    k.c.drop()
+    let saw_sit = false
+    let u = tick(mut k)
+    for _ in 0i32..540 {
+        u = tick(mut k)
+        if u.is_sitting { saw_sit = true }
+    }
+    assert saw_sit && u.is_sleeping
+    assert adaptive_period(u, false, false) == 1.0 / 12.0
+}
+
+test "skid streaks respect 2.5D vertical foreshortening and drop tiny boundary stubs" {
+    let sh = SkidFx { amt: 1.0, dx: 1.0, dz: 0.0, len: 200.0, ax: 0.0, az: 0.0, bx: 0.0, bz: 10.0 }
+    let sv = SkidFx { amt: 1.0, dx: 0.0, dz: 1.0, len: 200.0, ax: 0.0, az: 0.0, bx: 10.0, bz: 0.0 }
+    let gh = skid_layout(sh)
+    let gv = skid_layout(sv)
+    let lh = std.f64.hypot(gh.streaks[0].x1 - gh.streaks[0].x0, gh.streaks[0].y1 - gh.streaks[0].y0)
+    let lv = std.f64.hypot(gv.streaks[0].x1 - gv.streaks[0].x0, gv.streaks[0].y1 - gv.streaks[0].y0)
+    assert lh > 50.0 && lv > 15.0 && lv <= lh * SIN_ELEV + 0.01
+
+    // A streak pinned right against the skid box wall must be skipped rather than flipped or drawn as a dot.
+    let edge = SkidFx { amt: 1.0, dx: 0.0, dz: -1.0, len: 100.0, ax: 0.0, az: 180.0, bx: 0.0, bz: 180.0 }
+    let ge = skid_layout(edge)
+    assert ge.streaks[0].hw == 0.0 && ge.streaks[1].hw == 0.0
 }

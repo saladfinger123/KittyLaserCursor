@@ -149,7 +149,7 @@ pub fn run_app(benchmark: bool) -> u8 needs { Win32, std.sys.Env, std.sys.Fs } {
     let auto_check_started = benchmark
     let downloading_update = false
     let pending_release: Option<ReleaseInfo> = .None
-    let current_arch = if Win32.arch_is_arm64() != 0 { "arm64" } else { "x64" }
+    let current_arch = current_release_arch(Win32.arch_is_arm64() != 0)
 
     while !quit {
         let toggled = false
