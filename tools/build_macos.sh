@@ -20,7 +20,7 @@ fi
 echo "=== Building KittyLaserCursor v${VERSION} for macOS (${ARCH_TAG}) ==="
 
 blood check
-blood test
+blood test --release --timeout 120
 blood lint
 
 DIST="$ROOT/dist"
