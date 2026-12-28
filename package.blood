@@ -1,7 +1,7 @@
 Package {
     name: "catcursor"
     entry: "catcursor.main"
-    version: "2.3.0"
+    version: "2.3.1"
     ffi: Ffi {
         symbols: ["win_*", "d2d_*"]
         windows: Link {
@@ -18,6 +18,10 @@ Package {
                 "advapi32",
                 "winhttp",
                 "bcrypt",
+                "libcmt",
+                "libvcruntime",
+                "libcpmt",
+                "ucrt",
             ]
             ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
         }

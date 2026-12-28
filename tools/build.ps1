@@ -246,6 +246,16 @@ try {
         }
         Write-Host ("Verified PE ($archTag): machine=0x{0:X4} subsystem={1} size={2} bytes" -f $machine, $subsystem, $bytes.Length)
 
+        $readobj = Join-Path $llvmBin 'llvm-readobj.exe'
+        if (Test-Path -LiteralPath $readobj) {
+            $imports = & $readobj --coff-imports $exePath | Select-String -Pattern '^\s*Name:\s+(\S+)' | ForEach-Object { $_.Matches[0].Groups[1].Value }
+            $forbidden = $imports | Where-Object { $_ -match '^(vcruntime|msvcp|msvcr|concrt|vcomp)' }
+            if ($forbidden) {
+                throw "Forbidden non-OS runtime DLL import(s) in $archTag binary: $($forbidden -join ', ')"
+            }
+            Write-Host ("Verified PE imports ($archTag): {0} OS DLLs, 0 VC++ redistributable DLLs" -f $imports.Count)
+        }
+
         if ($t -eq $hostTarget -or $targets.Count -eq 1) {
             if ($t -eq $hostTarget) {
                 Copy-Item -LiteralPath $exePath -Destination $rootExePath -Force
