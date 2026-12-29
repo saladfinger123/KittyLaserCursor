@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/saladfinger123/kittylasercursor.svg)](https://bloodpkg.org/pkg/saladfinger123/kittylasercursor/)
+
 <div align="center">
   <img src="Assets/AppIcon.png" width="120" alt="KittyLaserCursor">
   <h1>KittyLaserCursor</h1>
